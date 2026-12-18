@@ -11,6 +11,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import boto3
@@ -32,13 +33,37 @@ class AWSServiceError(RuntimeError):
         self.status_code = status_code
 
 
+class HouseholdAccessDeniedError(AWSServiceError):
+    """Raised when a household does not exist or the caller lacks ownership/membership (uniform 403)."""
+
+    def __init__(self, message: str = "Access denied for the requested household.") -> None:
+        super().__init__(message, status_code=403)
+
+
 class InvalidPaginationTokenError(ValueError):
     """Raised when a client supplies a malformed or mismatched pagination token."""
 
 
+_HOUSEHOLD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
+
+
+def _normalize_raw_household_id(household_id: str) -> str:
+    clean = (household_id or "").strip()
+    if clean.startswith("HOUSEHOLD#"):
+        clean = clean[len("HOUSEHOLD#") :]
+    if not _HOUSEHOLD_ID_RE.match(clean):
+        raise HouseholdAccessDeniedError("Access denied for the requested household.")
+    return clean
+
+
+def _mask_log_ref(value: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:6].upper()
+    return f"REF-{digest}"
+
+
 def _household_pk(household_id: str) -> str:
-    clean = household_id.strip()
-    return clean if clean.startswith("HOUSEHOLD#") else f"HOUSEHOLD#{clean}"
+    clean = _normalize_raw_household_id(household_id)
+    return f"HOUSEHOLD#{clean}"
 
 
 def _raw_household_id(pk: str) -> str:
@@ -283,22 +308,98 @@ class AWSContext:
         self._last_ts_by_household[pk] = ts
         return ts
 
-    def upload_bill_to_s3(self, filename: str, content: bytes, content_type: str = "image/png") -> str:
-        """Store uploaded electricity bill or meter photo in Amazon S3."""
+    def upload_bill_to_s3(
+        self,
+        filename: str,
+        content: bytes,
+        content_type: str = "image/png",
+        household_id: str | None = None,
+    ) -> str:
+        """Store uploaded electricity bill or meter photo privately in Amazon S3 under server-controlled keys."""
         self.ensure_ready()
         if not self.bills_bucket:
             msg = "Missing required environment variable in live AWS mode: BILLS_BUCKET"
             self.log_event("Amazon S3", "ConfigError", msg)
             raise AWSServiceError(msg, status_code=500)
 
-        key = f"bills/{uuid.uuid4().hex[:10]}_{filename}"
+        base_name = Path((filename or "electricity_bill.png").replace("\\", "/")).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", base_name).lstrip(".") or "bill.bin"
+        if household_id:
+            raw_hh = _normalize_raw_household_id(household_id)
+            key = f"households/{raw_hh}/bills/{uuid.uuid4().hex[:12]}_{safe_name}"
+        else:
+            key = f"bills/{uuid.uuid4().hex[:12]}_{safe_name}"
+
         try:
-            self.s3.put_object(Bucket=self.bills_bucket, Key=key, Body=content, ContentType=content_type)
+            self.s3.put_object(
+                Bucket=self.bills_bucket,
+                Key=key,
+                Body=content,
+                ContentType=content_type,
+                ServerSideEncryption="AES256",
+            )
         except (ClientError, BotoCoreError) as exc:
             self._raise_boto_error("Amazon S3", "PutObject", exc)
 
-        self.log_event("Amazon S3", "PutObject", f"s3://{self.bills_bucket}/{key} ({len(content)} bytes)")
+        self.log_event("Amazon S3", "PutObject", f"Stored private bill object ({len(content)} bytes)")
         return key
+
+    def generate_bill_download_url(
+        self,
+        household_id: str,
+        doc_id: str,
+        user_sub: str,
+        expires_in: int = 300,
+    ) -> dict[str, Any]:
+        """Verify household ownership and issue a short-lived S3 presigned GET URL."""
+        profile = self.require_household_access(household_id, user_sub)
+        raw_hh = _normalize_raw_household_id(household_id)
+        docs = profile.get("bill_documents") or []
+        doc = next((d for d in docs if isinstance(d, dict) and d.get("doc_id") == doc_id), None)
+        if not doc:
+            raise AWSServiceError("Requested document was not found in this household.", status_code=404)
+
+        s3_key = str(doc.get("s3_key") or "")
+        expected_prefix = f"households/{raw_hh}/bills/"
+        if not s3_key.startswith(expected_prefix):
+            raise HouseholdAccessDeniedError("Access denied for the requested bill document.")
+
+        if not self.bills_bucket:
+            raise AWSServiceError("Missing required environment variable in live AWS mode: BILLS_BUCKET", status_code=500)
+
+        ttl = max(60, min(300, int(expires_in)))
+        try:
+            url = self.s3.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bills_bucket, "Key": s3_key},
+                ExpiresIn=ttl,
+            )
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon S3", "PresignGetObject", exc)
+
+        self.log_event("Amazon S3", "PresignGetObject", f"Generated {ttl}s URL for {_mask_log_ref(raw_hh)}")
+        return {
+            "doc_id": doc_id,
+            "filename": doc.get("filename"),
+            "expires_in_seconds": ttl,
+            "download_url": url,
+        }
+
+    def list_bill_documents(self, household_id: str, user_sub: str) -> list[dict[str, Any]]:
+        """List sanitized uploaded bill metadata strictly for authorized household members."""
+        profile = self.require_household_access(household_id, user_sub)
+        docs = profile.get("bill_documents") or []
+        return [
+            {
+                "doc_id": d.get("doc_id"),
+                "filename": d.get("filename"),
+                "content_type": d.get("content_type"),
+                "size_bytes": d.get("size_bytes"),
+                "uploaded_at": d.get("uploaded_at"),
+            }
+            for d in docs
+            if isinstance(d, dict) and d.get("doc_id")
+        ]
 
     def parse_bill_bytes(self, s3_key: str, content: bytes, filename: str) -> dict[str, Any]:
         """Extract key billing numbers using Amazon Textract (live images) or structured text parser."""
@@ -330,36 +431,330 @@ class AWSContext:
         extracted["s3_key"] = s3_key
         return extracted
 
-    def save_household(self, household_id: str, payload: dict[str, Any]) -> None:
-        """Persist or update the household PROFILE item without overwriting historical readings."""
+    def create_household(
+        self,
+        owner_sub: str,
+        owner_email: str | None = None,
+        initial_payload: dict[str, Any] | None = None,
+        household_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically create a new household owned by an authenticated user without overwriting existing records."""
+        clean_owner = (owner_sub or "").strip()
+        if not clean_owner:
+            raise AWSServiceError("Authenticated user subject (sub) is required to own a household.", status_code=401)
+
+        table = self._require_dynamo_table()
+        raw_id = _normalize_raw_household_id(household_id) if household_id else f"hh_{uuid.uuid4().hex[:12]}"
+        pk = f"HOUSEHOLD#{raw_id}"
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        base_profile: dict[str, Any] = dict(initial_payload or {})
+        base_profile["household_id"] = raw_id
+        base_profile["owner_sub"] = clean_owner
+        base_profile["member_subs"] = [clean_owner]
+        base_profile["members"] = [{"sub": clean_owner, "role": "owner", "email": owner_email}]
+        base_profile.setdefault("bill_documents", [])
+        base_profile["created_at"] = now_iso
+
+        profile_item = {
+            "household_id": pk,
+            "record_key": "PROFILE",
+            "record_type": "PROFILE",
+            "raw_household_id": raw_id,
+            "owner_sub": clean_owner,
+            "member_subs": [clean_owner],
+            "updated_at": now_iso,
+            "profile": _to_dynamo_value(base_profile),
+            "payload_json": json.dumps(base_profile),
+        }
+        membership_item = {
+            "household_id": f"USER#{clean_owner}",
+            "record_key": pk,
+            "record_type": "MEMBERSHIP",
+            "raw_household_id": raw_id,
+            "role": "owner",
+            "created_at": now_iso,
+        }
+        try:
+            table.put_item(
+                Item=profile_item,
+                ConditionExpression="attribute_not_exists(record_key)",
+            )
+            table.put_item(Item=membership_item)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise HouseholdAccessDeniedError("Access denied for the requested household.") from exc
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        except BotoCoreError as exc:
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+
+        self.log_event("Amazon DynamoDB", "PutItem", f"Created household {_mask_log_ref(raw_id)}")
+        return raw_id, base_profile
+
+    def require_household_access(
+        self,
+        household_id: str,
+        user_sub: str,
+        *,
+        require_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Verify ownership or membership for a household; returns uniform 403 if missing or unauthorized."""
+        clean_sub = (user_sub or "").strip()
+        if not clean_sub:
+            raise AWSServiceError("Authentication is required.", status_code=401)
         table = self._require_dynamo_table()
         pk = _household_pk(household_id)
+        try:
+            resp = table.get_item(Key={"household_id": pk, "record_key": "PROFILE"})
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon DynamoDB", "GetItem", exc)
+
+        item = resp.get("Item")
+        if not item:
+            raise HouseholdAccessDeniedError("Access denied for the requested household.")
+
+        profile = (
+            _from_dynamo_value(item["profile"])
+            if "profile" in item
+            else json.loads(item.get("payload_json", "{}") or "{}")
+        )
+        owner_sub = str(item.get("owner_sub") or profile.get("owner_sub") or "").strip()
+        if not owner_sub:
+            # Unmigrated/unowned legacy record cannot be claimed arbitrarily at request time
+            raise HouseholdAccessDeniedError("Access denied for the requested household.")
+
+        member_subs_raw = item.get("member_subs") or profile.get("member_subs") or [owner_sub]
+        member_subs = {str(s).strip() for s in member_subs_raw if str(s).strip()}
+        member_subs.add(owner_sub)
+
+        if clean_sub == owner_sub:
+            return profile
+        if not require_owner and clean_sub in member_subs:
+            return profile
+        raise HouseholdAccessDeniedError("Access denied for the requested household.")
+
+    def list_user_households(self, user_sub: str, limit: int = 25) -> list[dict[str, Any]]:
+        """Query only households belonging to user_sub via USER#<sub> partition key (never uses Scan)."""
+        clean_sub = (user_sub or "").strip()
+        if not clean_sub:
+            raise AWSServiceError("Authentication is required.", status_code=401)
+        table = self._require_dynamo_table()
+        user_pk = f"USER#{clean_sub}"
+        try:
+            resp = table.query(
+                KeyConditionExpression=Key("household_id").eq(user_pk) & Key("record_key").begins_with("HOUSEHOLD#"),
+                Limit=max(1, min(100, int(limit))),
+            )
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon DynamoDB", "Query", exc)
+
+        results: list[dict[str, Any]] = []
+        for idx_item in resp.get("Items", []):
+            raw_hh = str(idx_item.get("raw_household_id") or _raw_household_id(str(idx_item["record_key"])))
+            summary: dict[str, Any] = {
+                "household_id": raw_hh,
+                "role": idx_item.get("role", "member"),
+                "created_at": idx_item.get("created_at"),
+            }
+            try:
+                p_resp = table.get_item(Key={"household_id": f"HOUSEHOLD#{raw_hh}", "record_key": "PROFILE"})
+                p_item = p_resp.get("Item")
+                if p_item:
+                    prof = _from_dynamo_value(p_item.get("profile") or {})
+                    summary["tariff_id"] = prof.get("tariff_id")
+                    summary["household_mode"] = prof.get("household_mode")
+                    summary["latest_reading"] = prof.get("latest_reading")
+                    summary["projected_bill_inr"] = prof.get("projected_bill_inr")
+            except (ClientError, BotoCoreError):
+                pass
+            results.append(summary)
+        return results
+
+    def add_household_member(
+        self,
+        household_id: str,
+        actor_sub: str,
+        member_sub: str,
+        member_email: str | None = None,
+    ) -> dict[str, Any]:
+        """Allow a household owner to add an authorized member."""
+        clean_member = (member_sub or "").strip()
+        if not clean_member:
+            raise ValueError("member_sub is required.")
+        profile = self.require_household_access(household_id, actor_sub, require_owner=True)
+        member_subs = list(dict.fromkeys([*(profile.get("member_subs") or []), profile["owner_sub"], clean_member]))
+        members = list(profile.get("members") or [])
+        if not any(isinstance(m, dict) and m.get("sub") == clean_member for m in members):
+            members.append({"sub": clean_member, "role": "member", "email": member_email})
+
+        self.save_household(
+            household_id,
+            {"member_subs": member_subs, "members": members},
+            expected_owner_sub=actor_sub,
+        )
+        table = self._require_dynamo_table()
+        raw_id = _normalize_raw_household_id(household_id)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        try:
+            table.put_item(
+                Item={
+                    "household_id": f"USER#{clean_member}",
+                    "record_key": f"HOUSEHOLD#{raw_id}",
+                    "record_type": "MEMBERSHIP",
+                    "raw_household_id": raw_id,
+                    "role": "member",
+                    "created_at": now_iso,
+                }
+            )
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        return {"household_id": raw_id, "member_subs": member_subs}
+
+    def save_household(
+        self,
+        household_id: str,
+        payload: dict[str, Any],
+        expected_owner_sub: str | None = None,
+    ) -> None:
+        """Persist or update the household PROFILE item cleanly, enforcing ownership when specified."""
+        table = self._require_dynamo_table()
+        pk = _household_pk(household_id)
+        raw_id = _raw_household_id(pk)
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
         # Merge with existing profile so analysis updates do not erase uploaded bill profile fields
+        existing_item: dict[str, Any] | None = None
         existing_profile: dict[str, Any] = {}
         try:
             resp = table.get_item(Key={"household_id": pk, "record_key": "PROFILE"})
             if resp.get("Item"):
-                existing_profile = _from_dynamo_value(resp["Item"].get("profile") or json.loads(resp["Item"].get("payload_json", "{}")))
+                existing_item = resp["Item"]
+                existing_profile = _from_dynamo_value(existing_item.get("profile") or json.loads(existing_item.get("payload_json", "{}")))
         except (ClientError, BotoCoreError) as exc:
             self._raise_boto_error("Amazon DynamoDB", "GetItem", exc)
 
-        merged_profile = {**existing_profile, **payload}
-        item = {
+        existing_owner = str((existing_item or {}).get("owner_sub") or existing_profile.get("owner_sub") or "").strip() or None
+        existing_members = {
+            str(s).strip()
+            for s in ((existing_item or {}).get("member_subs") or existing_profile.get("member_subs") or ([] if not existing_owner else [existing_owner]))
+            if str(s).strip()
+        }
+        if expected_owner_sub:
+            if existing_item is None:
+                raise HouseholdAccessDeniedError("Access denied for the requested household.")
+            if not existing_owner or (expected_owner_sub != existing_owner and expected_owner_sub not in existing_members):
+                raise HouseholdAccessDeniedError("Access denied for the requested household.")
+
+        safe_payload = dict(payload)
+        if existing_owner:
+            safe_payload["owner_sub"] = existing_owner
+            safe_payload.setdefault("member_subs", sorted(existing_members))
+
+        merged_profile = {**existing_profile, **safe_payload}
+        item: dict[str, Any] = {
             "household_id": pk,
             "record_key": "PROFILE",
             "record_type": "PROFILE",
-            "raw_household_id": _raw_household_id(pk),
+            "raw_household_id": raw_id,
             "updated_at": now_iso,
             "profile": _to_dynamo_value(merged_profile),
             "payload_json": json.dumps(merged_profile),
         }
+        if existing_owner:
+            item["owner_sub"] = existing_owner
+            item["member_subs"] = merged_profile.get("member_subs", [existing_owner])
+
+        put_kwargs: dict[str, Any] = {"Item": item}
+        if expected_owner_sub and existing_owner:
+            put_kwargs["ConditionExpression"] = "owner_sub = :owner"
+            put_kwargs["ExpressionAttributeValues"] = {":owner": existing_owner}
+
         try:
-            table.put_item(Item=item)
+            table.put_item(**put_kwargs)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise HouseholdAccessDeniedError("Access denied for the requested household.") from exc
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        except BotoCoreError as exc:
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        self.log_event("Amazon DynamoDB", "PutItem", f"Updated household profile {_mask_log_ref(raw_id)}")
+
+    # ------------------------------------------------------------------
+    # Local Dev Authentication Persistence (Opt-in Local Mode ONLY)
+    # ------------------------------------------------------------------
+
+    def create_local_user(self, email: str, password_hash: str, username: str | None = None) -> dict[str, Any]:
+        """Store a local dev user account conditionally in DynamoDB (`AUTH_USER#<email>`)."""
+        table = self._require_dynamo_table()
+        clean_email = email.strip().lower()
+        pk = f"AUTH_USER#{clean_email}"
+        user_sub = f"local_{hashlib.sha256(clean_email.encode('utf-8')).hexdigest()[:16]}"
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        item = {
+            "household_id": pk,
+            "record_key": "ACCOUNT",
+            "record_type": "AUTH_USER",
+            "user_sub": user_sub,
+            "email": clean_email,
+            "username": (username or clean_email.split("@", 1)[0]).strip(),
+            "password_hash": password_hash,
+            "roles": ["member"],
+            "created_at": now_iso,
+        }
+        try:
+            table.put_item(Item=item, ConditionExpression="attribute_not_exists(record_key)")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise AWSServiceError("An account with this email is already registered.", status_code=409) from exc
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        except BotoCoreError as exc:
+            self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
+        return {
+            "user_sub": user_sub,
+            "email": clean_email,
+            "username": item["username"],
+            "roles": ["member"],
+        }
+
+    def get_local_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """Fetch local dev user account record by normalized email."""
+        table = self._require_dynamo_table()
+        pk = f"AUTH_USER#{email.strip().lower()}"
+        try:
+            resp = table.get_item(Key={"household_id": pk, "record_key": "ACCOUNT"})
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon DynamoDB", "GetItem", exc)
+        return resp.get("Item")
+
+    def revoke_local_token(self, jti: str, user_sub: str) -> None:
+        """Mark a local dev refresh token JTI as revoked."""
+        if not jti:
+            return
+        table = self._require_dynamo_table()
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        try:
+            table.put_item(
+                Item={
+                    "household_id": f"AUTH_REVOKED#{jti}",
+                    "record_key": "TOKEN",
+                    "record_type": "AUTH_REVOKED",
+                    "user_sub": user_sub,
+                    "revoked_at": now_iso,
+                }
+            )
         except (ClientError, BotoCoreError) as exc:
             self._raise_boto_error("Amazon DynamoDB", "PutItem", exc)
-        self.log_event("Amazon DynamoDB", "PutItem", f"Saved household profile '{_raw_household_id(pk)}'")
+
+    def is_local_token_revoked(self, jti: str) -> bool:
+        """Return True if a local dev refresh token has been revoked or logged out."""
+        if not jti:
+            return True
+        table = self._require_dynamo_table()
+        try:
+            resp = table.get_item(Key={"household_id": f"AUTH_REVOKED#{jti}", "record_key": "TOKEN"})
+        except (ClientError, BotoCoreError) as exc:
+            self._raise_boto_error("Amazon DynamoDB", "GetItem", exc)
+        return bool(resp.get("Item"))
 
     def get_household(self, household_id: str) -> dict[str, Any] | None:
         """Retrieve a household PROFILE record from Amazon DynamoDB."""
@@ -373,7 +768,7 @@ class AWSContext:
         item = resp.get("Item")
         if not item:
             return None
-        self.log_event("Amazon DynamoDB", "GetItem", f"Loaded household profile '{_raw_household_id(pk)}'")
+        self.log_event("Amazon DynamoDB", "GetItem", f"Loaded household profile {_mask_log_ref(_raw_household_id(pk))}")
         if "profile" in item:
             return _from_dynamo_value(item["profile"])
         return json.loads(item["payload_json"])
@@ -460,7 +855,7 @@ class AWSContext:
                     "latest_analysis": analysis_summary,
                 },
             )
-            self.log_event("Amazon DynamoDB", "Deduplicate", f"Skipped duplicate reading {current_reading:g} kWh for '{raw_id}'")
+            self.log_event("Amazon DynamoDB", "Deduplicate", f"Skipped duplicate reading {current_reading:g} kWh ({_mask_log_ref(raw_id)})")
             return {
                 "persistence_status": "deduplicated",
                 "reading_record_key": reading_sk,
@@ -541,7 +936,7 @@ class AWSContext:
                 "latest_analysis": analysis_summary,
             },
         )
-        self.log_event("Amazon DynamoDB", "PutItem", f"Saved {reading_sk} & {analysis_sk} for '{raw_id}'")
+        self.log_event("Amazon DynamoDB", "PutItem", f"Saved {reading_sk} & {analysis_sk} ({_mask_log_ref(raw_id)})")
         return {
             "persistence_status": "saved",
             "reading_record_key": reading_sk,
@@ -604,7 +999,7 @@ class AWSContext:
         self.log_event(
             "Amazon DynamoDB",
             "Query",
-            f"Fetched {len(items)} reading(s) for '{raw_id}' ({'newest_first' if newest_first else 'chronological'})",
+            f"Fetched {len(items)} reading(s) ({_mask_log_ref(raw_id)}, {'newest_first' if newest_first else 'chronological'})",
         )
         return {
             "household_id": raw_id,
@@ -630,7 +1025,7 @@ class AWSContext:
                 sub_resp = self.sns.subscribe(TopicArn=self.topic_arn, Protocol="email", Endpoint=contact)
                 sub_arn = sub_resp.get("SubscriptionArn", "pending confirmation")
                 subscription_status = "pending_confirmation" if sub_arn == "pending confirmation" else "subscribed"
-                self.log_event("Amazon SNS", "Subscribe", f"Subscribed {contact} ({subscription_status})")
+                self.log_event("Amazon SNS", "Subscribe", f"Subscribed verified email ({subscription_status})")
             except (ClientError, BotoCoreError) as exc:
                 subscription_status = "error"
                 if isinstance(exc, ClientError):
@@ -684,8 +1079,9 @@ def _extract_fields_from_text(raw_text: str, filename: str) -> dict[str, Any]:
     units = int(units_match.group(1)) if units_match else max(50, curr_reading - prev_reading)
     sanctioned_kw = float(load_match.group(1)) if load_match else 2.0
 
+    sanitized_filename = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename or "bill.png").name).lstrip(".") or "bill.bin"
     return {
-        "filename": filename,
+        "filename": sanitized_filename,
         "tariff_id": tariff_id,
         "discom_detected": discom_detected,
         "prev_bill_reading": prev_reading,

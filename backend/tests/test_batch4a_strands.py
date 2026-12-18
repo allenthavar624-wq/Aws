@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import agent_detective
 import app as app_module
+import auth as auth_module
 import aws_services
 
 EXPECTED_TOOL_NAMES = {
@@ -181,6 +182,10 @@ def test_1_2_and_3_bedrock_config_tool_registration_and_loop(monkeypatch) -> Non
 def test_4_and_5_api_detective_natural_language_and_tool_integration(monkeypatch) -> None:
     monkeypatch.setenv("AWS_MODE", "local")
     monkeypatch.setenv("BIJLIGUARD_FORCE_LOCAL", "1")
+    monkeypatch.setenv("LOCAL_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LOCAL_AUTH_SECRET", "batch4a_test_local_secret_minimum_32chars")
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
     ctx = aws_services.AWSContext()
     monkeypatch.setattr(app_module, "aws", ctx)
 
@@ -199,11 +204,18 @@ def test_4_and_5_api_detective_natural_language_and_tool_integration(monkeypatch
         lambda **kwargs: (mock_model, "mock.bedrock.claude-haiku", "ap-south-1", None),
     )
 
+    member_tokens = auth_module.issue_local_tokens(user_sub="local_b4a_m", email="b4am@example.com", username="B4A", live_mode_override=False)
+    admin_tokens = auth_module.issue_local_tokens(user_sub="local_b4a_a", email="b4aa@example.com", username="Admin", roles=("member", "admin"), live_mode_override=False)
+    member_headers = {"Authorization": f"Bearer {member_tokens['access_token']}"}
+    admin_headers = {"Authorization": f"Bearer {admin_tokens['access_token']}"}
+
     client = TestClient(app_module.app)
+    hh_id = client.post("/api/households", headers=member_headers, json={"tariff_id": "DELHI_BSES"}).json()["household_id"]
     resp = client.post(
         "/api/detective",
+        headers=member_headers,
         json={
-            "household_id": "hh_nl_test",
+            "household_id": hh_id,
             "question": "If I cut my 1500W heater by 1 hr/day and geyser by 10 mins, what will I save?",
             "has_measured_reading": True,
             "extra_daily_kwh": 3.5,
@@ -231,8 +243,9 @@ def test_4_and_5_api_detective_natural_language_and_tool_integration(monkeypatch
     assert data["tools_used"] == ["calculate_what_if_savings"]
     assert "saving ₹" in data["answer"]
 
-    # Telemetry must not store raw private question
-    logs = client.get("/api/aws-logs").json()["logs"]
+    # Telemetry requires admin role and must not store raw private question
+    assert client.get("/api/aws-logs", headers=member_headers).status_code == 403
+    logs = client.get("/api/aws-logs", headers=admin_headers).json()["logs"]
     det_logs = [entry for entry in logs if entry["operation"] == "EnergyDetective"]
     assert det_logs
     assert det_logs[0]["service"] == "Amazon Bedrock"
@@ -337,9 +350,16 @@ def test_8_and_9_missing_model_config_and_deterministic_fallback(monkeypatch) ->
 
 def test_10_invalid_request_validation(monkeypatch) -> None:
     monkeypatch.setenv("AWS_MODE", "local")
+    monkeypatch.setenv("BIJLIGUARD_FORCE_LOCAL", "1")
+    monkeypatch.setenv("LOCAL_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LOCAL_AUTH_SECRET", "batch4a_test_local_secret_minimum_32chars")
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
     ctx = aws_services.AWSContext()
     monkeypatch.setattr(app_module, "aws", ctx)
+    tokens = auth_module.issue_local_tokens(user_sub="local_b4a_v", email="b4av@example.com", username="B4AV", live_mode_override=False)
     client = TestClient(app_module.app)
+    client.headers.update({"Authorization": f"Bearer {tokens['access_token']}"})
 
     base = {
         "extra_daily_kwh": 2.0,

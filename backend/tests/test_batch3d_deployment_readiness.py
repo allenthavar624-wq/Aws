@@ -17,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import agent_detective
 import app as app_module
+import auth as auth_module
 import aws_services
 
 
@@ -121,10 +122,17 @@ def test_packaging_files_and_env_example_contain_no_secrets() -> None:
 
 def test_upload_bill_validates_type_size_and_filename(monkeypatch) -> None:
     monkeypatch.setenv("AWS_MODE", "local")
+    monkeypatch.setenv("BIJLIGUARD_FORCE_LOCAL", "1")
+    monkeypatch.setenv("LOCAL_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LOCAL_AUTH_SECRET", "batch3d_test_local_secret_minimum_32chars")
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
     ctx = aws_services.AWSContext()
     monkeypatch.setattr(app_module, "aws", ctx)
+    tokens = auth_module.issue_local_tokens(user_sub="local_b3d", email="b3d@example.com", username="B3D", live_mode_override=False)
     client = TestClient(app_module.app)
+    client.headers.update({"Authorization": f"Bearer {tokens['access_token']}"})
 
     # Unsupported extension
     r_bad_ext = client.post(
@@ -159,7 +167,7 @@ def test_upload_bill_validates_type_size_and_filename(monkeypatch) -> None:
     assert r_big.status_code == 413
     assert "5 MB" in r_big.json()["detail"]
 
-    # Valid upload with path-traversal filename is sanitized
+    # Valid upload with path-traversal filename is sanitized and raw S3 key is omitted
     r_ok = client.post(
         "/api/upload-bill",
         files={"file": ("../../punjab_bill.txt", b"PSPCL\nClosing Reading: 18500", "text/plain")},
@@ -167,7 +175,14 @@ def test_upload_bill_validates_type_size_and_filename(monkeypatch) -> None:
     assert r_ok.status_code == 200
     body = r_ok.json()
     assert body["parsed"]["filename"] == "punjab_bill.txt"
-    assert ".." not in body["parsed"]["s3_key"]
+    assert "s3_key" not in body["parsed"]
+    hh_id = body["household_id"]
+    stored_key = ctx.get_household(hh_id)["bill_documents"][0]["s3_key"]
+    assert ".." not in stored_key
+    assert stored_key.startswith(f"households/{hh_id}/bills/")
+    url_resp = client.get(f"/api/households/{hh_id}/bills/{body['doc_id']}/url")
+    assert url_resp.status_code == 200
+    assert ".." not in url_resp.json()["download_url"]
 
 
 def test_aws_mode_controls_local_vs_live_without_silent_fallback(monkeypatch) -> None:

@@ -45,13 +45,28 @@ export interface BillCalculation {
   units: number;
   energy_charge_inr: number;
   fixed_charge_inr: number;
+  wheeling_charge_inr?: number;
+  fac_charge_inr?: number;
+  electricity_duty_inr?: number;
+  tose_inr?: number;
+  surcharge_inr?: number;
   duty_and_surcharge_inr: number;
+  gross_before_duty_inr?: number;
   subsidy_saved_inr: number;
   total_inr: number;
   effective_rate: number;
   cliff_limit_units: number;
   cliff_label: string;
   cliff_jump_penalty_inr: number;
+  billing_cycle_days?: number;
+  connection_phase?: number | null;
+  fac_per_unit?: number | null;
+  fac_status?: 'not_applicable' | 'unavailable' | 'applied';
+  variable_charges_unavailable?: string[];
+  is_estimate?: boolean;
+  tariff_order_ref?: string | null;
+  consumer_category?: string | null;
+  tariff_notes?: string[];
   slab_lines: Array<{ range: string; units: number; rate: number; charge_inr: number }>;
 }
 
@@ -191,4 +206,51 @@ export interface MeterHistoryResponse {
   items: MeterHistoryItem[];
   next_token: string | null;
   has_more: boolean;
+}
+
+export interface AuthUserInfo {
+  sub: string;
+  email: string | null;
+  username: string | null;
+  roles: string[];
+}
+
+export interface AuthConfigResponse {
+  provider: 'cognito' | 'local_dev' | 'unconfigured';
+  live_mode: boolean;
+  local_auth_enabled: boolean;
+  cognito_configured: boolean;
+  cognito: {
+    region: string;
+    user_pool_id: string | null;
+    client_id: string | null;
+    domain: string | null;
+  } | null;
+  warning: string | null;
+}
+
+export interface AuthSession {
+  accessToken: string;
+  refreshToken: string | null;
+  expiresAt: number; // Unix epoch seconds
+  provider: 'cognito' | 'local_dev';
+  user: AuthUserInfo;
+}
+
+export interface HouseholdSummary {
+  household_id: string;
+  role: string;
+  created_at?: string | null;
+  tariff_id?: string | null;
+  household_mode?: string | null;
+  latest_reading?: number | null;
+  projected_bill_inr?: number | null;
+}
+
+export interface BillDocumentMeta {
+  doc_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  uploaded_at?: string | null;
 }

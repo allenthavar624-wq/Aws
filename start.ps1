@@ -10,7 +10,14 @@ if (-not (Test-Path $venvPython)) {
     & (Join-Path $root "setup.ps1")
 }
 
-$backendCmd = "Set-Location '$backendDir'; & '.\.venv\Scripts\python.exe' -m uvicorn app:app --reload --port 8000"
+$localAuthSecret = $env:LOCAL_AUTH_SECRET
+if (-not $localAuthSecret) {
+    $bytes = New-Object byte[] 24
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $localAuthSecret = [Convert]::ToBase64String($bytes)
+}
+
+$backendCmd = "Set-Location '$backendDir'; `$env:AWS_MODE='local'; `$env:LOCAL_AUTH_ENABLED='true'; `$env:LOCAL_AUTH_SECRET='$localAuthSecret'; & '.\.venv\Scripts\python.exe' -m uvicorn app:app --reload --port 8000"
 $frontendCmd = "Set-Location '$frontendDir'; npm run dev"
 
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd

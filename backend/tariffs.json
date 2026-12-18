@@ -71,24 +71,37 @@
   },
   "MAHA_MSEDCL": {
     "id": "MAHA_MSEDCL",
-    "name": "Maharashtra (MSEDCL Domestic)",
+    "name": "Maharashtra (MSEDCL Domestic LT-I)",
     "city": "Pune / Nagpur",
     "latitude": 18.5204,
     "longitude": 73.8567,
     "currency": "INR",
-    "fixed_charge_per_kw": 64.0,
+    "consumer_category": "LT I(B): LT - Residential (0-20 kW)",
+    "tariff_order_ref": "MERC Case No. 75 of 2025 (Order dated 25 March 2026, effective 1 April 2026 for FY 2026-27)",
+    "fixed_charge_per_kw": 0.0,
+    "fixed_charge_mode": "per_connection_month",
+    "fixed_charge_single_phase": 130.0,
+    "fixed_charge_three_phase": 435.0,
+    "three_phase_load_threshold_kw": 7.5,
+    "extra_fixed_charge_above_kw": 10.0,
+    "extra_fixed_charge_per_10kw": 215.0,
+    "prorate_fixed_by_cycle": true,
+    "wheeling_charge_per_unit": 1.60,
     "duty_pct": 16.0,
-    "surcharge_pct": 4.0,
+    "duty_base": "fixed_energy_wheeling_fac",
+    "surcharge_pct": 0.0,
+    "tose_pct": 0.0,
+    "fac_mode": "variable_monthly_slab",
     "subsidy_rule": {
       "type": "none",
       "limit_units": 300,
       "label": "300-Unit High Tariff Jump"
     },
     "slabs": [
-      { "up_to": 100, "rate": 4.71 },
-      { "up_to": 300, "rate": 10.29 },
-      { "up_to": 500, "rate": 14.55 },
-      { "up_to": null, "rate": 16.64 }
+      { "up_to": 100, "rate": 3.96 },
+      { "up_to": 300, "rate": 10.80 },
+      { "up_to": 500, "rate": 15.03 },
+      { "up_to": null, "rate": 17.53 }
     ]
   },
   "PG_SUBMETER": {

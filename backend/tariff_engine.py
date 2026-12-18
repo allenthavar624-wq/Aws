@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -60,26 +61,147 @@ def _compute_slab_energy(units: float, slabs: list[dict[str, Any]]) -> tuple[flo
     return total_energy, breakdown
 
 
+def _compute_fixed_charge(
+    tariff: dict[str, Any],
+    sanctioned_kw: float,
+    billing_cycle_days: int,
+    connection_phase: int | None,
+    is_flat_override: bool,
+) -> tuple[float, int | None, list[str]]:
+    """Compute DISCOM fixed/demand charge respecting per-kW vs MSEDCL per-connection phase rules."""
+    if is_flat_override:
+        return 0.0, None, []
+
+    mode = tariff.get("fixed_charge_mode", "per_kw")
+    notes: list[str] = []
+    if mode == "per_connection_month":
+        if connection_phase is not None:
+            if int(connection_phase) not in (1, 3):
+                raise ValueError("connection_phase must be 1 (Single Phase) or 3 (Three Phase).")
+            phase = int(connection_phase)
+        else:
+            threshold_kw = tariff.get("three_phase_load_threshold_kw")
+            phase = 3 if (threshold_kw is not None and float(sanctioned_kw) > float(threshold_kw)) else 1
+
+        monthly_fixed = (
+            float(tariff.get("fixed_charge_three_phase", 435.0))
+            if phase == 3
+            else float(tariff.get("fixed_charge_single_phase", 130.0))
+        )
+        extra_above_kw = tariff.get("extra_fixed_charge_above_kw")
+        extra_per_10kw = float(tariff.get("extra_fixed_charge_per_10kw", 0.0))
+        if phase == 3 and extra_above_kw is not None and float(sanctioned_kw) > float(extra_above_kw) and extra_per_10kw > 0:
+            blocks = math.ceil((float(sanctioned_kw) - float(extra_above_kw)) / 10.0)
+            monthly_fixed += blocks * extra_per_10kw
+
+        if tariff.get("prorate_fixed_by_cycle") and billing_cycle_days != 30:
+            fixed_charge = monthly_fixed * (float(billing_cycle_days) / 30.0)
+            notes.append(
+                f"Fixed charge prorated pro-rata for {billing_cycle_days}-day billing cycle (30-day standard month)."
+            )
+        else:
+            fixed_charge = monthly_fixed
+
+        if float(sanctioned_kw) > 20.0:
+            notes.append("LT-I(B) residential energy slab rates apply up to 20 kW load.")
+        return fixed_charge, phase, notes
+
+    return float(tariff.get("fixed_charge_per_kw", 0.0)) * float(sanctioned_kw), None, notes
+
+
+def _compute_fac_charge(
+    tariff: dict[str, Any],
+    units_clamped: float,
+    fac_per_unit: float | None,
+    fac_slab_rates: list[dict[str, Any]] | None,
+) -> tuple[float, str, list[str], list[str]]:
+    """Compute Fuel Adjustment Charge (FAC) when available, or flag it explicitly as unavailable."""
+    if fac_slab_rates is not None:
+        fac_amt, _ = _compute_slab_energy(units_clamped, fac_slab_rates)
+        return fac_amt, "applied", [], []
+    if fac_per_unit is not None:
+        return units_clamped * float(fac_per_unit), "applied", [], []
+    if tariff.get("fac_mode") == "variable_monthly_slab":
+        return (
+            0.0,
+            "unavailable",
+            ["FAC (Fuel Adjustment Charge)"],
+            [
+                "Estimated bill excludes monthly variable Fuel Adjustment Charge (FAC) because the "
+                "applicable monthly FAC circular rate is not supplied (16% Electricity Duty also applies on FAC)."
+            ],
+        )
+    return 0.0, "not_applicable", [], []
+
+
 def calculate_bill(
     units: float,
     sanctioned_kw: float = 2.0,
     tariff_id: str = "DELHI_BSES",
     custom_tariff: dict[str, Any] | None = None,
     flat_rate_override: float | None = None,
+    billing_cycle_days: int = 30,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
+    fac_slab_rates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Calculate an electricity bill under any registered or custom DISCOM rule."""
     tariff = get_tariff(tariff_id, custom_tariff)
     slabs = tariff["slabs"]
-    if flat_rate_override is not None and tariff_id == "PG_SUBMETER":
+    is_flat_override = flat_rate_override is not None and tariff_id == "PG_SUBMETER"
+    if is_flat_override:
         slabs = [{"up_to": None, "rate": float(flat_rate_override)}]
 
+    cycle_days_val = max(1, int(billing_cycle_days))
     units_clamped = round(max(0.0, float(units)), 1)
     energy_charge, slab_lines = _compute_slab_energy(units_clamped, slabs)
-    fixed_charge = float(tariff.get("fixed_charge_per_kw", 0.0)) * float(sanctioned_kw)
-    surcharge = energy_charge * (float(tariff.get("surcharge_pct", 0.0)) / 100.0)
-    duty = energy_charge * (float(tariff.get("duty_pct", 0.0)) / 100.0)
+    fixed_charge, resolved_phase, fixed_notes = _compute_fixed_charge(
+        tariff=tariff,
+        sanctioned_kw=float(sanctioned_kw),
+        billing_cycle_days=cycle_days_val,
+        connection_phase=connection_phase,
+        is_flat_override=is_flat_override,
+    )
 
-    gross_total = energy_charge + fixed_charge + surcharge + duty
+    wheeling_rate = 0.0 if is_flat_override else float(tariff.get("wheeling_charge_per_unit", 0.0))
+    wheeling_charge = units_clamped * wheeling_rate
+    fac_charge, fac_status, unavailable_vars, fac_notes = (
+        (0.0, "not_applicable", [], [])
+        if is_flat_override
+        else _compute_fac_charge(tariff, units_clamped, fac_per_unit, fac_slab_rates)
+    )
+
+    duty_pct = float(tariff.get("duty_pct", 0.0))
+    surcharge_pct = float(tariff.get("surcharge_pct", 0.0))
+    tose_pct = float(tariff.get("tose_pct", 0.0))
+    duty_base_mode = tariff.get("duty_base", "energy_charge")
+
+    if duty_base_mode == "fixed_energy_wheeling_fac":
+        energy_r = round(energy_charge, 2)
+        fixed_r = round(fixed_charge, 2)
+        wheeling_r = round(wheeling_charge, 2)
+        fac_r = round(fac_charge, 2)
+        taxable_base = round(energy_r + fixed_r + wheeling_r + fac_r, 2)
+        duty_r = round(taxable_base * (duty_pct / 100.0), 2)
+        surcharge_r = round(taxable_base * (surcharge_pct / 100.0), 2)
+        tose_r = round(taxable_base * (tose_pct / 100.0), 2)
+        gross_total = round(taxable_base + duty_r + surcharge_r + tose_r, 2)
+        duty_and_surcharge_r = round(duty_r + surcharge_r + tose_r, 2)
+    else:
+        energy_r = round(energy_charge, 2)
+        fixed_r = round(fixed_charge, 2)
+        wheeling_r = round(wheeling_charge, 2)
+        fac_r = round(fac_charge, 2)
+        surcharge = energy_charge * (surcharge_pct / 100.0)
+        duty = energy_charge * (duty_pct / 100.0)
+        tose = energy_charge * (tose_pct / 100.0)
+        duty_r = round(duty, 2)
+        surcharge_r = round(surcharge, 2)
+        tose_r = round(tose, 2)
+        taxable_base = round(energy_charge + fixed_charge + wheeling_charge + fac_charge, 2)
+        gross_total = energy_charge + fixed_charge + wheeling_charge + fac_charge + surcharge + duty + tose
+        duty_and_surcharge_r = round(surcharge + duty + tose, 2)
+
     subsidy_saved = 0.0
 
     subsidy = tariff.get("subsidy_rule", {}) or {}
@@ -99,13 +221,10 @@ def calculate_bill(
     else:
         total_inr = gross_total
 
-    # Estimate cliff jump penalty if user crosses limit_units by +1 unit
-    bill_at_limit = 0.0 if sub_type == "cliff_zero_up_to" else gross_total
+    # Estimate cliff jump penalty if user crosses limit_units
     if sub_type == "cliff_zero_up_to":
         over_energy, _ = _compute_slab_energy(limit_units + 1.0, slabs)
-        over_gross = over_energy + fixed_charge + over_energy * (
-            (float(tariff.get("surcharge_pct", 0.0)) + float(tariff.get("duty_pct", 0.0))) / 100.0
-        )
+        over_gross = over_energy + fixed_charge + over_energy * ((surcharge_pct + duty_pct) / 100.0)
         partial_max = float(subsidy.get("partial_subsidy_max_inr") or 0.0)
         partial_limit = subsidy.get("partial_subsidy_up_to")
         if partial_limit and (limit_units + 1.0) <= float(partial_limit):
@@ -113,24 +232,43 @@ def calculate_bill(
         else:
             cliff_penalty = over_gross
     else:
-        # Compare effective marginal cost jump above limit_units
         base_e, _ = _compute_slab_energy(limit_units, slabs)
         above_e, _ = _compute_slab_energy(limit_units + 50.0, slabs)
-        cliff_penalty = max(0.0, (above_e - base_e) - (bill_at_limit * 0.0))
+        delta_var = (above_e - base_e) + (50.0 * wheeling_rate)
+        cliff_penalty = delta_var * (1.0 + (duty_pct + surcharge_pct + tose_pct) / 100.0) if duty_base_mode == "fixed_energy_wheeling_fac" else max(0.0, above_e - base_e)
+
+    notes = fixed_notes + fac_notes
+    if tariff.get("id") == "MAHA_MSEDCL":
+        notes.append("Tax on Sale of Electricity (ToSE): Nil for residential consumers (MSEDCL Circular No. 354).")
 
     return {
         "tariff_id": tariff["id"],
         "tariff_name": tariff["name"],
         "units": round(units_clamped, 1),
-        "energy_charge_inr": round(energy_charge, 2),
-        "fixed_charge_inr": round(fixed_charge, 2),
-        "duty_and_surcharge_inr": round(surcharge + duty, 2),
+        "energy_charge_inr": energy_r,
+        "fixed_charge_inr": fixed_r,
+        "wheeling_charge_inr": wheeling_r,
+        "fac_charge_inr": fac_r,
+        "electricity_duty_inr": duty_r,
+        "tose_inr": tose_r,
+        "surcharge_inr": surcharge_r,
+        "duty_and_surcharge_inr": duty_and_surcharge_r,
+        "gross_before_duty_inr": taxable_base,
         "subsidy_saved_inr": round(subsidy_saved, 2),
         "total_inr": round(total_inr, 2),
         "effective_rate": round(total_inr / units_clamped, 2) if units_clamped > 0 else 0.0,
         "cliff_limit_units": limit_units,
         "cliff_label": subsidy.get("label", "Tariff Slab Threshold"),
         "cliff_jump_penalty_inr": round(cliff_penalty, 2),
+        "billing_cycle_days": cycle_days_val,
+        "connection_phase": resolved_phase,
+        "fac_per_unit": round(float(fac_per_unit), 4) if fac_per_unit is not None else None,
+        "fac_status": fac_status,
+        "variable_charges_unavailable": unavailable_vars,
+        "is_estimate": bool(unavailable_vars),
+        "tariff_order_ref": tariff.get("tariff_order_ref"),
+        "consumer_category": tariff.get("consumer_category"),
+        "tariff_notes": notes,
         "slab_lines": slab_lines,
     }
 
@@ -154,6 +292,9 @@ def project_monthly_curve(
     custom_tariff: dict[str, Any] | None = None,
     flat_rate_override: float | None = None,
     budget_cap_units: float | None = None,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
+    fac_slab_rates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Simulate Day 1..cycle_days cumulative kWh for baseline, current pace, and optimized plan."""
     days_elapsed = max(1, min(cycle_days, int(days_elapsed)))
@@ -303,9 +444,39 @@ def project_monthly_curve(
     final_projected_kwh = daily_series[-1]["projected_kwh"]
     final_optimized_kwh = daily_series[-1]["optimized_kwh"]
 
-    baseline_bill = calculate_bill(final_baseline_kwh, sanctioned_kw, tariff_id, custom_tariff, flat_rate_override)
-    projected_bill = calculate_bill(final_projected_kwh, sanctioned_kw, tariff_id, custom_tariff, flat_rate_override)
-    optimized_bill = calculate_bill(final_optimized_kwh, sanctioned_kw, tariff_id, custom_tariff, flat_rate_override)
+    baseline_bill = calculate_bill(
+        final_baseline_kwh,
+        sanctioned_kw,
+        tariff_id,
+        custom_tariff,
+        flat_rate_override,
+        billing_cycle_days=cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+        fac_slab_rates=fac_slab_rates,
+    )
+    projected_bill = calculate_bill(
+        final_projected_kwh,
+        sanctioned_kw,
+        tariff_id,
+        custom_tariff,
+        flat_rate_override,
+        billing_cycle_days=cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+        fac_slab_rates=fac_slab_rates,
+    )
+    optimized_bill = calculate_bill(
+        final_optimized_kwh,
+        sanctioned_kw,
+        tariff_id,
+        custom_tariff,
+        flat_rate_override,
+        billing_cycle_days=cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+        fac_slab_rates=fac_slab_rates,
+    )
 
     actual_heater_hours_cut = (effective_heater_cut / heater_kw) if heater_kw > 0 else 0.0
 
@@ -378,6 +549,10 @@ def evaluate_tariff_cliff_risk(
     flat_rate_override: float | None = None,
     budget_cap_units: float | None = None,
     custom_tariff: dict[str, Any] | None = None,
+    billing_cycle_days: int = 30,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
+    fac_slab_rates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate whether projected usage crosses the next uncrossed slab/subsidy threshold."""
     if not tariff_id or (tariff_id != "CUSTOM" and tariff_id not in TARIFF_REGISTRY) or (
@@ -433,6 +608,10 @@ def evaluate_tariff_cliff_risk(
         tariff_id=tariff_id,
         custom_tariff=custom_tariff,
         flat_rate_override=flat_rate_override,
+        billing_cycle_days=billing_cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+        fac_slab_rates=fac_slab_rates,
     )
     bill_at_projected = calculate_bill(
         units=proj_units,
@@ -440,6 +619,10 @@ def evaluate_tariff_cliff_risk(
         tariff_id=tariff_id,
         custom_tariff=custom_tariff,
         flat_rate_override=flat_rate_override,
+        billing_cycle_days=billing_cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+        fac_slab_rates=fac_slab_rates,
     )
     excess_units = round(proj_units - next_threshold, 1)
     bill_impact_inr = round(max(0.0, float(bill_at_projected["total_inr"]) - float(bill_at_threshold["total_inr"])), 2)
@@ -456,4 +639,6 @@ def evaluate_tariff_cliff_risk(
         "bill_at_threshold_inr": bill_at_threshold["total_inr"],
         "projected_bill_inr": bill_at_projected["total_inr"],
         "bill_impact_inr": bill_impact_inr,
+        "variable_charges_unavailable": bill_at_projected.get("variable_charges_unavailable", []),
+        "is_estimate": bill_at_projected.get("is_estimate", False),
     }

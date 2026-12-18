@@ -10,11 +10,15 @@ import {
   History,
   Home,
   IndianRupee,
+  KeyRound,
+  Lock,
+  LogOut,
   Plane,
   ShieldCheck,
   Snowflake,
   Sparkles,
   Upload,
+  UserPlus,
   Users,
   Zap,
 } from 'lucide-react'
@@ -28,10 +32,22 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import {
+  confirmCognitoRegistration,
+  loadStoredSession,
+  loginWithConfig,
+  logoutAuthSession,
+  refreshAuthSession,
+  registerWithConfig,
+  saveStoredSession,
+} from './auth'
 import type {
   AnalyzeResponse,
+  AuthConfigResponse,
+  AuthSession,
   AwsLogEntry,
   DetectiveResponse,
+  HouseholdSummary,
   MeterHistoryItem,
   MeterHistoryResponse,
   SampleBill,
@@ -114,6 +130,19 @@ function ConsumptionTooltip({
 }
 
 export default function App() {
+  const [authConfig, setAuthConfig] = useState<AuthConfigResponse | null>(null)
+  const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession())
+  const [authTab, setAuthTab] = useState<'login' | 'register' | 'confirm'>('login')
+  const [authEmail, setAuthEmail] = useState<string>('')
+  const [authPassword, setAuthPassword] = useState<string>('')
+  const [authUsername, setAuthUsername] = useState<string>('')
+  const [confirmCode, setConfirmCode] = useState<string>('')
+  const [authLoading, setAuthLoading] = useState<boolean>(false)
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
+  const [userHouseholds, setUserHouseholds] = useState<HouseholdSummary[]>([])
+  const [activeDocId, setActiveDocId] = useState<string | null>(null)
+
   const [awsMode, setAwsMode] = useState<string>('Checking AWS...')
   const [awsLogs, setAwsLogs] = useState<AwsLogEntry[]>([])
   const [showAwsPanel, setShowAwsPanel] = useState<boolean>(false)
@@ -125,7 +154,7 @@ export default function App() {
   const [ocrEngine, setOcrEngine] = useState<string>('Ready')
 
   // Core household inputs
-  const [householdId, setHouseholdId] = useState<string>('hh_delhi_200_cliff')
+  const [householdId, setHouseholdId] = useState<string>('')
   const [householdMode, setHouseholdMode] = useState<string>('OWN_HOME')
   const [tariffId, setTariffId] = useState<string>('DELHI_BSES')
   const [userSelectedTariff, setUserSelectedTariff] = useState<boolean>(false)
@@ -138,6 +167,8 @@ export default function App() {
   const [awayDays, setAwayDays] = useState<number>(0)
   const [flatRate, setFlatRate] = useState<number>(10.0)
   const [budgetCapUnits, setBudgetCapUnits] = useState<number | undefined>(undefined)
+  const [connectionPhase, setConnectionPhase] = useState<number>(1)
+  const [facPerUnitInput, setFacPerUnitInput] = useState<string>('')
 
   // What-If Sliders (hours / minutes trimmed; backend converts using selected wattage)
   const [heaterCutHours, setHeaterCutHours] = useState<number>(1.0)
@@ -172,9 +203,74 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
-  const refreshLogs = async () => {
+  const isAdmin = Boolean(session?.user?.roles?.includes('admin'))
+
+  const handleSessionExpired = (notice = 'Your session has expired. Please sign in again.') => {
+    saveStoredSession(null)
+    setSession(null)
+    setAuthPassword('')
+    setAnalysis(null)
+    setDetective(null)
+    setHistoryItems([])
+    setHouseholdId('')
+    setUserHouseholds([])
+    setAwsLogs([])
+    setAuthNotice(notice)
+  }
+
+  const authFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    let activeSession = session
+    if (!activeSession?.accessToken) {
+      handleSessionExpired('Please sign in to access your household data.')
+      throw new Error('Authentication required. Please sign in.')
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (activeSession.expiresAt - nowSec <= 60 && activeSession.refreshToken) {
+      const refreshed = await refreshAuthSession(API_BASE, authConfig, activeSession)
+      if (refreshed) {
+        activeSession = refreshed
+        setSession(refreshed)
+      }
+    }
+
+    const makeHeaders = (token: string) => {
+      const h = new Headers(init.headers)
+      h.set('Authorization', `Bearer ${token}`)
+      return h
+    }
+
+    let res = await fetch(url, { ...init, headers: makeHeaders(activeSession.accessToken) })
+    if (res.status === 401 && activeSession.refreshToken) {
+      const refreshed = await refreshAuthSession(API_BASE, authConfig, activeSession)
+      if (refreshed) {
+        setSession(refreshed)
+        res = await fetch(url, { ...init, headers: makeHeaders(refreshed.accessToken) })
+      }
+    }
+    if (res.status === 401) {
+      handleSessionExpired('Session expired or invalid. Please sign in again.')
+      throw new Error('Session expired. Please sign in again.')
+    }
+    return res
+  }
+
+  const refreshHouseholds = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/aws-logs`)
+      const res = await authFetch(`${API_BASE}/api/households`)
+      if (res.ok) {
+        const data = await res.json()
+        setUserHouseholds(data.households || [])
+      }
+    } catch {
+      // ignore initial list failure if unauthenticated
+    }
+  }
+
+  const refreshLogs = async () => {
+    if (!isAdmin) return
+    try {
+      const res = await authFetch(`${API_BASE}/api/aws-logs`)
       if (res.ok) {
         const data = await res.json()
         setAwsMode(data.aws_mode)
@@ -192,7 +288,7 @@ export default function App() {
     try {
       const params = new URLSearchParams({ limit: '10' })
       if (token) params.set('next_token', token)
-      const res = await fetch(`${API_BASE}/api/households/${encodeURIComponent(hhId)}/history?${params.toString()}`)
+      const res = await authFetch(`${API_BASE}/api/households/${encodeURIComponent(hhId)}/history?${params.toString()}`)
       if (!res.ok) {
         let msg = 'Failed to load reading history'
         try {
@@ -220,15 +316,19 @@ export default function App() {
   useEffect(() => {
     const boot = async () => {
       try {
-        const [hRes, tRes, sRes] = await Promise.all([
+        const [hRes, aRes, tRes, sRes] = await Promise.all([
           fetch(`${API_BASE}/api/health`),
+          fetch(`${API_BASE}/api/auth/config`),
           fetch(`${API_BASE}/api/tariffs`),
           fetch(`${API_BASE}/api/sample-bills`),
         ])
         if (hRes.ok) {
           const h = await hRes.json()
           setAwsMode(h.aws_mode)
-          setAwsLogs(h.recent_aws_logs || [])
+        }
+        if (aRes.ok) {
+          const a = (await aRes.json()) as AuthConfigResponse
+          setAuthConfig(a)
         }
         if (tRes.ok) {
           const t = await tRes.json()
@@ -238,13 +338,25 @@ export default function App() {
           const s = await sRes.json()
           setSamples(s.samples || [])
         }
-        await handleLoadSample('delhi_200_cliff')
       } catch {
         setErrorMsg('Cannot reach BijliGuard backend on port 8000. Start uvicorn first.')
       }
     }
     void boot()
   }, [])
+
+  useEffect(() => {
+    if (!session) return
+    const loadAuthedWorkspace = async () => {
+      await refreshHouseholds()
+      if (isAdmin) await refreshLogs()
+      if (!householdId) {
+        await handleLoadSample('delhi_200_cliff')
+      }
+    }
+    void loadAuthedWorkspace()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.user?.sub])
 
   const runAnalysis = async (overrides?: Partial<{
     householdId: string
@@ -276,7 +388,7 @@ export default function App() {
     }
 
     const payload = {
-      household_id: overrides?.householdId ?? householdId,
+      household_id: (overrides?.householdId ?? householdId) || null,
       tariff_id: tId,
       household_mode: overrides?.householdMode ?? householdMode,
       sanctioned_kw: overrides?.sanctionedKw ?? sanctionedKw,
@@ -293,9 +405,14 @@ export default function App() {
       geyser_reduction_mins_day: overrides?.geyserCutMins ?? geyserCutMins,
       flat_rate_override: tId === 'PG_SUBMETER' ? (overrides?.flatRate ?? flatRate) : null,
       budget_cap_units: overrides && 'budgetCapUnits' in overrides ? overrides.budgetCapUnits : budgetCapUnits,
+      connection_phase: tId === 'MAHA_MSEDCL' ? connectionPhase : null,
+      fac_per_unit:
+        tId === 'MAHA_MSEDCL' && facPerUnitInput.trim() !== '' && !Number.isNaN(Number(facPerUnitInput))
+          ? Number(facPerUnitInput)
+          : null,
     }
 
-    const res = await fetch(`${API_BASE}/api/analyze`, {
+    const res = await authFetch(`${API_BASE}/api/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -315,8 +432,10 @@ export default function App() {
       throw new Error(msg)
     }
     const data: AnalyzeResponse = await res.json()
+    setHouseholdId(data.household_id)
     setAnalysis(data)
     setPersistenceWarning(data.persistence_status === 'error' ? (data.persistence_warning || 'DynamoDB save failed.') : null)
+    await refreshHouseholds()
     await refreshLogs()
     return data
   }
@@ -352,12 +471,12 @@ export default function App() {
     const timeoutId = window.setTimeout(() => controller.abort(), 25000)
 
     try {
-      const res = await fetch(`${API_BASE}/api/detective`, {
+      const res = await authFetch(`${API_BASE}/api/detective`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          household_id: qaOverrides?.householdId ?? currentAnalysis?.household_id ?? householdId,
+          household_id: (qaOverrides?.householdId ?? currentAnalysis?.household_id ?? householdId) || null,
           question: trimmedQ || null,
           has_measured_reading: hasReading,
           extra_daily_kwh: currentAnalysis ? currentAnalysis.projection.extra_winter_daily_kwh : 0,
@@ -382,6 +501,11 @@ export default function App() {
           potential_savings_inr: currentAnalysis ? currentAnalysis.projection.potential_savings_inr : null,
           weather_summary: currentAnalysis ? currentAnalysis.weather : null,
           whatif_summary: currentAnalysis?.projection.whatif ?? null,
+          connection_phase: tId === 'MAHA_MSEDCL' ? connectionPhase : null,
+          fac_per_unit:
+            tId === 'MAHA_MSEDCL' && facPerUnitInput.trim() !== '' && !Number.isNaN(Number(facPerUnitInput))
+              ? Number(facPerUnitInput)
+              : null,
         }),
       })
       if (!res.ok) {
@@ -440,13 +564,17 @@ export default function App() {
     setUploadGuideMsg(null)
     setUserSelectedTariff(false)
     try {
-      const res = await fetch(`${API_BASE}/api/sample-bills/${sampleId}/load`, { method: 'POST' })
-      if (!res.ok) throw new Error('Failed to load sample bill')
+      const res = await authFetch(`${API_BASE}/api/sample-bills/${sampleId}/load`, { method: 'POST' })
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}))
+        throw new Error(typeof errBody.detail === 'string' ? errBody.detail : 'Failed to load sample bill')
+      }
       const data = await res.json()
       const s: SampleBill = data.sample
 
       setActiveSampleId(sampleId)
       setHouseholdId(data.household_id)
+      setActiveDocId(data.doc_id ?? null)
       setBillPreviewB64(data.bill_preview_base64)
       setOcrEngine(data.ocr_engine)
       setTariffId(s.tariff_id)
@@ -501,6 +629,7 @@ export default function App() {
       })
 
       await runDetective(aData, {
+        householdId: data.household_id,
         heaterHours: s.default_answers.heater_hours_per_night,
         heaterWatts: s.default_answers.heater_watts,
         geyserMins: s.default_answers.geyser_extra_mins,
@@ -534,7 +663,7 @@ export default function App() {
         form.append('tariff_id', tariffId)
         form.append('user_selected_tariff', 'true')
       }
-      const res = await fetch(`${API_BASE}/api/upload-bill`, { method: 'POST', body: form })
+      const res = await authFetch(`${API_BASE}/api/upload-bill`, { method: 'POST', body: form })
       if (!res.ok) {
         let msg = 'Bill upload failed'
         try {
@@ -549,8 +678,10 @@ export default function App() {
       const p = data.parsed
       setActiveSampleId('')
       setHouseholdId(data.household_id)
+      setActiveDocId(data.doc_id ?? null)
       setBillPreviewB64(data.bill_preview_base64)
       setOcrEngine(p.ocr_engine)
+      await refreshHouseholds()
       setTariffId(p.tariff_id ?? '')
       if (!userSelectedTariff) {
         setUserSelectedTariff(false)
@@ -613,7 +744,7 @@ export default function App() {
     setErrorMsg(null)
     setAlertSentMsg(null)
     try {
-      const res = await fetch(`${API_BASE}/api/alerts/trigger`, {
+      const res = await authFetch(`${API_BASE}/api/alerts/trigger`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -650,6 +781,79 @@ export default function App() {
     }
   }
 
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!authConfig) {
+      setAuthError('Authentication config is still loading from backend.')
+      return
+    }
+    setAuthLoading(true)
+    setAuthError(null)
+    setAuthNotice(null)
+    try {
+      if (authTab === 'login') {
+        const nextSession = await loginWithConfig(API_BASE, authConfig, authEmail, authPassword)
+        setAuthPassword('')
+        setSession(nextSession)
+      } else if (authTab === 'register') {
+        const regRes = await registerWithConfig(API_BASE, authConfig, authEmail, authPassword, authUsername)
+        if (regRes.needsConfirmation) {
+          setAuthTab('confirm')
+          setAuthNotice(regRes.message || 'Check your email for the verification code.')
+        } else if (regRes.session) {
+          setAuthPassword('')
+          setSession(regRes.session)
+        }
+      } else {
+        await confirmCognitoRegistration(authConfig, authEmail, confirmCode)
+        const nextSession = await loginWithConfig(API_BASE, authConfig, authEmail, authPassword)
+        setAuthPassword('')
+        setConfirmCode('')
+        setSession(nextSession)
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Authentication failed.')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    await logoutAuthSession(API_BASE, session)
+    setSession(null)
+    setAuthPassword('')
+    setAnalysis(null)
+    setDetective(null)
+    setHistoryItems([])
+    setHouseholdId('')
+    setActiveDocId(null)
+    setBillPreviewB64(null)
+    setUserHouseholds([])
+    setAwsLogs([])
+    setShowAwsPanel(false)
+    setAuthNotice('Signed out cleanly.')
+  }
+
+  const handleOpenPresignedBill = async () => {
+    if (!householdId || !activeDocId) return
+    setErrorMsg(null)
+    try {
+      const res = await authFetch(
+        `${API_BASE}/api/households/${encodeURIComponent(householdId)}/bills/${encodeURIComponent(activeDocId)}/url`
+      )
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}))
+        throw new Error(typeof errBody.detail === 'string' ? errBody.detail : 'Unable to generate bill download URL.')
+      }
+      const data = await res.json()
+      if (data.download_url) {
+        window.open(data.download_url, '_blank', 'noopener,noreferrer')
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Bill download error')
+    }
+  }
+
   const proj = analysis?.projection
   const isOverCliff = proj ? proj.projected_bill.units > proj.cliff_limit_units : false
 
@@ -675,18 +879,41 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
               <Cloud className="h-3.5 w-3.5" />
               {awsMode}
             </span>
-            <button
-              onClick={() => setShowAwsPanel(!showAwsPanel)}
-              className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
-            >
-              <Activity className="h-3.5 w-3.5 text-sky-400" />
-              AWS Telemetry ({awsLogs.length})
-            </button>
+            {session && (
+              <>
+                <span
+                  className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border ${
+                    session.provider === 'cognito'
+                      ? 'bg-sky-500/10 text-sky-300 border-sky-500/25'
+                      : 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {session.user.email || session.user.username} ({session.provider === 'cognito' ? 'Cognito' : 'Local Dev Auth'})
+                </span>
+                {isAdmin && (
+                  <button
+                    onClick={() => setShowAwsPanel(!showAwsPanel)}
+                    className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-sky-400" />
+                    AWS Telemetry ({awsLogs.length})
+                  </button>
+                )}
+                <button
+                  onClick={() => void handleLogout()}
+                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border border-slate-700 hover:border-rose-500/40 cursor-pointer transition"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign Out
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -723,6 +950,188 @@ export default function App() {
             {errorMsg}
           </div>
         )}
+
+        {!session ? (
+          <section className="max-w-md mx-auto mt-8 rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-5 shadow-2xl">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Lock className="h-4 w-4 text-amber-400" />
+                  Sign In to BijliGuard
+                </h2>
+                <span
+                  className={`text-[10px] px-2.5 py-0.5 rounded-full border font-medium ${
+                    authConfig?.provider === 'cognito'
+                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {authConfig?.provider === 'cognito'
+                    ? 'Amazon Cognito'
+                    : authConfig?.provider === 'local_dev'
+                    ? 'Local Dev Auth Only'
+                    : 'Checking Auth...'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Every household bill, meter history, S3 upload, and flatmate split is strictly isolated per authenticated owner.
+              </p>
+            </div>
+
+            {authConfig?.provider === 'local_dev' && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                Local Development Authentication (Moto Mode Only) — Disabled automatically in live AWS / Lambda production.
+              </div>
+            )}
+
+            {authConfig?.provider === 'unconfigured' && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-200">
+                Authentication is not configured on this server. Set Cognito User Pool variables (or opt-in local dev auth).
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthTab('login')
+                  setAuthError(null)
+                }}
+                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  authTab === 'login' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthTab('register')
+                  setAuthError(null)
+                }}
+                className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                  authTab === 'register' || authTab === 'confirm'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Create Account
+              </button>
+            </div>
+
+            {authNotice && (
+              <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-2.5 text-xs text-sky-200">
+                {authNotice}
+              </div>
+            )}
+            {authError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {authError}
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
+              {authTab === 'register' && authConfig?.provider === 'local_dev' && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Display Name (optional)</label>
+                  <input
+                    type="text"
+                    value={authUsername}
+                    onChange={(e) => setAuthUsername(e.target.value)}
+                    placeholder="e.g. Rohan Sharma"
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              {authTab !== 'confirm' ? (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Password</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete={authTab === 'register' ? 'new-password' : 'current-password'}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="Minimum 8 characters"
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Cognito Verification Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={confirmCode}
+                    onChange={(e) => setConfirmCode(e.target.value)}
+                    placeholder="6-digit code from email"
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authLoading || authConfig?.provider === 'unconfigured'}
+                className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition cursor-pointer disabled:opacity-60"
+              >
+                {authLoading
+                  ? 'Authenticating...'
+                  : authTab === 'login'
+                  ? 'Sign In to Dashboard'
+                  : authTab === 'register'
+                  ? 'Register & Sign In'
+                  : 'Verify Email & Sign In'}
+              </button>
+            </form>
+          </section>
+        ) : (
+          <>
+            {userHouseholds.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/50 px-3.5 py-2 text-xs">
+                <span className="text-slate-400">
+                  Authorized Households ({userHouseholds.length}):{' '}
+                  <span className="font-mono text-slate-200">{householdId || 'New household'}</span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={householdId}
+                    onChange={(e) => {
+                      const nextId = e.target.value
+                      setHouseholdId(nextId)
+                      setActiveDocId(null)
+                      if (nextId) void fetchHistory(nextId)
+                    }}
+                    className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs text-slate-200"
+                  >
+                    <option value="">-- Switch Household --</option>
+                    {userHouseholds.map((hh) => (
+                      <option key={hh.household_id} value={hh.household_id}>
+                        {hh.household_id} ({hh.tariff_id || 'custom'} • {hh.role})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
 
         {/* Step 1: Quick Indian Scenarios + Bill Upload */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5">
@@ -943,6 +1352,33 @@ export default function App() {
                 )}
               </div>
 
+              {tariffId === 'MAHA_MSEDCL' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Supply Phase (MSEDCL)</label>
+                    <select
+                      value={connectionPhase}
+                      onChange={(e) => setConnectionPhase(Number(e.target.value))}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
+                    >
+                      <option value={1}>1-Phase (₹130/mth)</option>
+                      <option value={3}>3-Phase (₹435/mth)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Monthly FAC (₹/kWh, opt.)</label>
+                    <input
+                      type="number"
+                      step={0.05}
+                      placeholder="Unavailable (₹0)"
+                      value={facPerUnitInput}
+                      onChange={(e) => setFacPerUnitInput(e.target.value)}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+
               <button
                 onClick={() => void handleRecalculate()}
                 disabled={loading}
@@ -952,8 +1388,19 @@ export default function App() {
               </button>
 
               {billPreviewB64 && (
-                <div className="pt-2 border-t border-slate-800">
-                  <div className="text-[11px] text-slate-400 mb-1.5">Stored Bill Snapshot (Amazon S3):</div>
+                <div className="pt-2 border-t border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-400">Stored Bill Snapshot (Private S3):</span>
+                    {activeDocId && householdId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenPresignedBill()}
+                        className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                      >
+                        Presigned Download (5m)
+                      </button>
+                    )}
+                  </div>
                   <img
                     src={`data:image/png;base64,${billPreviewB64}`}
                     alt="Uploaded electricity bill preview"
@@ -1641,12 +2088,64 @@ export default function App() {
                           <span>₹{line.charge_inr.toFixed(2)}</span>
                         </div>
                       ))}
-                      <div className="flex justify-between text-slate-400 pt-1 border-t border-slate-800">
-                        <span>Fixed + Duty + Surcharge</span>
-                        <span>
-                          ₹{(proj.projected_bill.fixed_charge_inr + proj.projected_bill.duty_and_surcharge_inr).toFixed(2)}
-                        </span>
-                      </div>
+
+                      {proj.projected_bill.tariff_id === 'MAHA_MSEDCL' ? (
+                        <>
+                          <div className="flex justify-between text-slate-300 pt-1 border-t border-slate-800">
+                            <span>Energy Charges Subtotal</span>
+                            <span>₹{proj.projected_bill.energy_charge_inr.toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-300">
+                            <span>Wheeling Charges ({proj.projected_bill.units}u × ₹1.60)</span>
+                            <span>₹{(proj.projected_bill.wheeling_charge_inr ?? 0).toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-300">
+                            <span>
+                              Fixed Charges (
+                              {proj.projected_bill.connection_phase === 3 ? '3-Phase' : '1-Phase'}
+                              {proj.projected_bill.billing_cycle_days && proj.projected_bill.billing_cycle_days !== 30
+                                ? `, ${proj.projected_bill.billing_cycle_days}d prorated`
+                                : ''}
+                              )
+                            </span>
+                            <span>₹{proj.projected_bill.fixed_charge_inr.toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-300">
+                            <span>
+                              Fuel Adjustment Charge (FAC)
+                              {proj.projected_bill.fac_status === 'applied' && proj.projected_bill.fac_per_unit != null
+                                ? ` (₹${proj.projected_bill.fac_per_unit}/u)`
+                                : ''}
+                            </span>
+                            {proj.projected_bill.fac_status === 'unavailable' ? (
+                              <span className="text-amber-300">Unavailable (₹0.00)</span>
+                            ) : (
+                              <span>₹{(proj.projected_bill.fac_charge_inr ?? 0).toFixed(2)}</span>
+                            )}
+                          </div>
+                          <div className="flex justify-between text-slate-400">
+                            <span>Electricity Duty (16% on Fixed+Energy+Wheeling+FAC)</span>
+                            <span>
+                              ₹
+                              {(
+                                proj.projected_bill.electricity_duty_inr ?? proj.projected_bill.duty_and_surcharge_inr
+                              ).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-500">
+                            <span>Tax on Sale of Electricity (ToSE — Residential)</span>
+                            <span>₹{(proj.projected_bill.tose_inr ?? 0).toFixed(2)} (Nil)</span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex justify-between text-slate-400 pt-1 border-t border-slate-800">
+                          <span>Fixed + Duty + Surcharge</span>
+                          <span>
+                            ₹{(proj.projected_bill.fixed_charge_inr + proj.projected_bill.duty_and_surcharge_inr).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
+
                       {proj.projected_bill.subsidy_saved_inr > 0 && (
                         <div className="flex justify-between text-emerald-400">
                           <span>Govt Subsidy Applied</span>
@@ -1654,9 +2153,20 @@ export default function App() {
                         </div>
                       )}
                       <div className="flex justify-between text-sm font-bold text-white pt-1 border-t border-slate-800">
-                        <span>Projected Total</span>
+                        <span>{proj.projected_bill.is_estimate ? 'Total Estimated Bill' : 'Projected Total'}</span>
                         <span>₹{proj.projected_bill.total_inr.toFixed(2)}</span>
                       </div>
+
+                      {proj.projected_bill.is_estimate && (
+                        <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-[11px] text-amber-200 leading-relaxed">
+                          Estimate notice: {(proj.projected_bill.variable_charges_unavailable || []).join(', ') || 'Variable charges'} unavailable without the latest notified circular rate (excluded from total; enter monthly FAC if known).
+                        </div>
+                      )}
+                      {proj.projected_bill.tariff_order_ref && (
+                        <p className="text-[10px] text-slate-500 pt-0.5">
+                          Schedule: {proj.projected_bill.tariff_order_ref}
+                        </p>
+                      )}
                     </div>
                   </section>
 
@@ -1801,6 +2311,8 @@ export default function App() {
             </section>
           </div>
         </div>
+          </>
+        )}
       </main>
     </div>
   )

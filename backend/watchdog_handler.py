@@ -100,6 +100,8 @@ def _extract_household_state(table: Any, profile_item: dict[str, Any]) -> dict[s
         "days_elapsed": int(days_elapsed or 1),
         "cycle_days": int(cycle_days),
         "heater_watts": int(req.get("heater_watts") or 1500),
+        "connection_phase": req.get("connection_phase") or profile_data.get("connection_phase"),
+        "fac_per_unit": req.get("fac_per_unit") if req.get("fac_per_unit") is not None else profile_data.get("fac_per_unit"),
     }
 
 
@@ -185,6 +187,9 @@ def check_all_households(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 sanctioned_kw=state["sanctioned_kw"],
                 flat_rate_override=state["flat_rate_override"],
                 budget_cap_units=state["budget_cap_units"],
+                billing_cycle_days=state["cycle_days"],
+                connection_phase=state.get("connection_phase"),
+                fac_per_unit=state.get("fac_per_unit"),
             )
             if not risk.get("should_alert"):
                 skipped += 1

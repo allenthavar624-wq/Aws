@@ -18,14 +18,15 @@ Built for **Winter Hacks (Event 03 · Bharat Builds Tour — WeMakeDevs × AWS B
 ## AWS Architecture
 
 ```text
-[React + Tailwind + Recharts UI (AWS Amplify)]
+[React + Tailwind + Recharts UI (Auth Session Gate)]
         │
         ▼
-[API Gateway + AWS Lambda / FastAPI (AWS SAM template.yaml)]
-        ├──► [Amazon S3]            (Stores uploaded bills & meter snapshots)
-        ├──► [Amazon Textract]      (Extracts DISCOM, readings & units from bills)
-        ├──► [Strands Agents SDK]   (Reconciles kWh budget, detects phantom loads & coaches savings)
-        ├──► [Amazon DynamoDB]      (Stores household profiles & projections)
+[API Gateway (Cognito JWT Authorizer) + AWS Lambda / FastAPI (template.yaml)]
+        ├──► [Amazon Cognito]       (User Pool sign-up/login + RS256 JWKS + Admins group)
+        ├──► [Amazon S3]            (Private household-scoped bill objects + SSE-AES256 + 300s presigned URLs)
+        ├──► [Amazon Textract]      (Extracts DISCOM, readings & units from uploaded bills)
+        ├──► [Strands Agents SDK]   (Owner-scoped Energy Detective tools + Bedrock LLM coaching)
+        ├──► [Amazon DynamoDB]      (Single-table USER# ownership index, PROFILE, READING#, ANALYSIS#, ALERT#)
         └──► [EventBridge + SNS]    (Daily cold-wave watchdog & proactive slab-jump alerts)
 ```
 
@@ -105,13 +106,14 @@ npm run dev
 Open **http://localhost:5173** in your browser (`vite.config.ts` proxies `/api/*` requests directly to `http://127.0.0.1:8000`).
 
 #### 4. Try It Right Away
+* Sign in or create a local-dev account (when launched with [`start.ps1`](start.ps1), opt-in local development authentication is automatically enabled; for manual `uvicorn` startup set `$env:LOCAL_AUTH_ENABLED="true"` and `$env:LOCAL_AUTH_SECRET` to a random 32+ character string — disabled unconditionally in live AWS mode where Amazon Cognito handles auth).
 * Click any built-in **Sample Bill** preset (Delhi BSES 200-unit cliff, Noida Shared Flat, or PG Sub-Meter), or upload a sample bill from [`demo_bills/`](demo_bills/) (then enter a current 5-digit meter reading and days elapsed).
 * Ask questions in **Energy Detective** (runs in verified Deterministic Fallback mode locally unless `BEDROCK_MODEL_ID` + AWS Bedrock access are configured).
-* Adjust **What-If** heater/geyser sliders, test **Shared Flatmate Fair-Split**, inspect **Saved Meter Reading History**, or trigger a simulated **SNS Slab Alert**.
+* Adjust **What-If** heater/geyser sliders, test **Shared Flatmate Fair-Split**, inspect **Saved Meter Reading History**, generate short-lived bill download links, or trigger a simulated **SNS Slab Alert**.
 
 #### 5. Run All Tests & Checks
 ```powershell
-# Backend test suite (66 tests across Batches 2A-4A)
+# Backend test suite (91 tests across Batches 2A-4C)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v tests/
 
@@ -162,19 +164,28 @@ Reference placeholders in [`.env.example`](.env.example):
 | `HOUSEHOLDS_TABLE` | Backend | DynamoDB single-table name (`!Ref HouseholdsTable` in SAM) |
 | `ALERTS_TOPIC_ARN` | Backend | SNS topic ARN (`!Ref SlabAlertsTopic` in SAM) |
 | `ALLOWED_ORIGINS` | Backend | Comma-separated allowed frontend origins (no `*` with credentials) |
+| `COGNITO_USER_POOL_ID` | Backend | Amazon Cognito User Pool ID (`!Ref BijliGuardUserPool` in SAM) |
+| `COGNITO_CLIENT_ID` | Backend | Amazon Cognito App Client ID (`!Ref BijliGuardUserPoolClient` in SAM) |
+| `COGNITO_REGION` | Backend | Cognito User Pool region (defaults to `AWS_REGION`) |
+| `LOCAL_AUTH_ENABLED` | Backend | `false` in `template.yaml` and unconditionally disabled in live AWS mode; set `true` only locally |
+| `LOCAL_AUTH_SECRET` | Backend | Env-provided HMAC secret (>=16 chars) used strictly for local dev tokens |
 | `BEDROCK_MODEL_ID` | Backend | Optional Bedrock model ID for Strands Agent |
 | `VITE_API_BASE_URL` | Frontend build | Deployed API Gateway base URL without trailing slash (e.g. `https://abc123.execute-api.ap-south-1.amazonaws.com/prod`) |
 
 ### 3. DynamoDB Schema & Migration Note
 `HouseholdsTable` (`template.yaml`) uses a composite key single-table design:
-* **Partition Key (`HASH`):** `household_id` (`String`) — formatted `HOUSEHOLD#<id>`
+* **Partition Key (`HASH`):** `household_id` (`String`)
 * **Sort Key (`RANGE`):** `record_key` (`String`)
-  * `PROFILE` — household metadata & latest snapshot
-  * `READING#<utc_iso_timestamp>` — immutable chronological meter readings
-  * `ANALYSIS#<utc_iso_timestamp>` — linked analysis snapshot
-  * `ALERT#<fingerprint>` — idempotent EventBridge watchdog lock (`PENDING` / `SENT` / `FAILED`)
+  * `HOUSEHOLD#<id>` + `PROFILE` — household metadata, `owner_sub`, `member_subs`, private `bill_documents`, & latest snapshot
+  * `HOUSEHOLD#<id>` + `READING#<utc_iso_timestamp>` — immutable chronological meter readings
+  * `HOUSEHOLD#<id>` + `ANALYSIS#<utc_iso_timestamp>` — linked analysis snapshot
+  * `HOUSEHOLD#<id>` + `ALERT#<fingerprint>` — idempotent EventBridge watchdog lock (`PENDING` / `SENT` / `FAILED`)
+  * `USER#<sub>` + `HOUSEHOLD#<id>` — per-user household membership index enabling `GET /api/households` via `Query` (zero `Scan`)
+  * `AUTH_USER#<email>` / `AUTH_REVOKED#<jti>` — local-dev-only auth accounts and rotated/revoked refresh token JTIs (never populated when `AWS_MODE=live`)
 
-* **Migration warning:** If you previously deployed an older BijliGuard table that only had partition key `household_id` (without sort key `record_key`), DynamoDB cannot add a sort key in-place. Export any legacy items, deploy a new table with both keys (`household_id` + `record_key`), and backfill legacy records with `record_key = "PROFILE"`.
+* **Migration warning:**
+  1. If you previously deployed an older BijliGuard table without sort key `record_key`, deploy the composite table schema and copy records with `record_key = "PROFILE"`.
+  2. Any legacy pre-Batch-4C `PROFILE` item lacking `owner_sub` fails closed (`403`) on interactive API endpoints until an administrator explicitly assigns `owner_sub`, `member_subs`, and a matching `USER#<owner_sub>` membership item; EventBridge `DailyColdWaveWatchdog` continues scanning `PROFILE` records independently without interactive user auth.
 
 ### 4. Frontend Hosting Architecture (Recommended)
 Static Vite bundles (`frontend/dist`) should be hosted separately on **Amazon S3 + CloudFront** (with Origin Access Control, OAC) or **AWS Amplify Hosting**:
@@ -262,14 +273,20 @@ Replace `<API_URL>` with the `ApiUrl` output from `sam deploy` (without trailing
 
 ---
 
-## Security & Authorization Blockers Before Public Release
+## Authentication, Authorization & Security Architecture (Batch 4C)
 
-* **Authorization Gap (Critical Production Blocker):** Endpoints such as `/api/households/{household_id}/history` and `/api/analyze` currently treat `household_id` as an unauthenticated identifier rather than enforcing user ownership. **Do not expose this API as a multi-tenant public internet service without adding authentication (e.g., Amazon Cognito User Pools + API Gateway JWT Authorizer checking `sub` ownership on every `HOUSEHOLD#` partition key).**
-* **Configured Safeguards:**
-  * S3 `BillsBucket` enforces `PublicAccessBlockConfiguration` and SSE-S3 `AES256` encryption.
-  * `/api/upload-bill` validates allowed extensions/MIME types, sanitizes filenames, and enforces a 5 MB upload size limit.
-  * FastAPI CORS reads explicit `ALLOWED_ORIGINS` (`allow_credentials=False`) instead of combining `*` with credentials.
-  * Global FastAPI exception handler prevents raw Python stack traces from leaking in HTTP 500 responses.
+* **Production Identity & Access Control:**
+  * [`template.yaml`](template.yaml) provisions an **Amazon Cognito User Pool** (`BijliGuardUserPool`), public SPA **UserPoolClient** (`BijliGuardUserPoolClient`), and an `admins` **UserPoolGroup** (`BijliGuardAdminsGroup`), enforced at API Gateway via `CognitoAuthorizer` (with `aws.cognito.signin.user.admin` scope).
+  * FastAPI performs defense-in-depth JWT verification in [`backend/auth.py`](backend/auth.py) (`RS256` signature via Cognito JWKS, `exp`, `iss`, `client_id` / `aud`, `token_use`), unconditionally disabling local dev auth in live AWS / Lambda environments.
+* **Protected Endpoint Matrix:**
+  * **Public (`Authorizer: NONE`):** `GET /api/health` (sanitized; no logs/ARNs), `GET /api/auth/config`, `GET /api/tariffs`, `GET /api/sample-bills`, `GET /api/bill-calc`, plus local-dev-only `/api/auth/{register,login,refresh}` (`403` in live mode).
+  * **Authenticated Owner / Member Required (`401` missing/invalid JWT, uniform `403` non-owner/non-existent ID):** `GET/POST /api/households`, `POST /api/households/{id}/members` (owner-only), `GET /api/households/{id}/bills`, `GET /api/households/{id}/bills/{doc_id}/url` (300s presigned S3 GET URL), `GET /api/households/{id}/history`, `POST /api/sample-bills/{id}/load`, `POST /api/upload-bill`, `POST /api/analyze`, `POST /api/detective`, `POST /api/alerts/trigger` (also blocks subscribing another user's email for non-admins).
+  * **Admin Role / Cognito `admins` Group Only (`403` for normal users):** `GET /api/aws-logs`.
+* **S3, Upload & Agent Safeguards:**
+  * S3 `BillsBucket` enforces `PublicAccessBlockConfiguration` and SSE-S3 `AES256` encryption; objects are stored privately under `households/<hh_id>/bills/<uuid>_<sanitized_name>` and never exposed via permanent public URLs.
+  * `/api/upload-bill` validates allowed extensions/MIME types, sanitizes path-traversal characters, and enforces a 5 MB upload size limit.
+  * Strands Energy Detective scopes `history_reader` and `_validate_agent_output` in Python to the authenticated caller's verified `household_id`.
+* **Live AWS Verification Notice:** All Cognito JWT checks (expired tokens, `iss`/`client_id` mismatch, RS256 JWKS verification) and S3/DynamoDB isolation tests are verified via automated tests using mocked RSA JWK keys and Moto; deploy `template.yaml` and verify end-to-end against live Cognito/API Gateway in your AWS account before public launch.
 
 ---
 
@@ -286,6 +303,7 @@ Aws/
 ├── demo_bills/                # Ready-to-upload sample bill images & text files
 ├── backend/
 │   ├── app.py                 # FastAPI API, upload guards, CORS & /api/detective Q&A
+│   ├── auth.py                # Cognito RS256 JWKS verification & opt-in local dev JWTs
 │   ├── tariff_engine.py       # Declarative JSON slab + subsidy cliff projector
 │   ├── tariffs.json           # Verified DISCOM tariff configs + PG sub-meter mode
 │   ├── weather.py             # Live Open-Meteo 7-day cold-wave forecast fetcher

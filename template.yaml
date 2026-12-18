@@ -27,6 +27,10 @@ Globals:
         ALERTS_TOPIC_ARN: !Ref SlabAlertsTopic
         ALLOWED_ORIGINS: !Ref AllowedOrigin
         BEDROCK_MODEL_ID: !Ref BedrockModelId
+        COGNITO_USER_POOL_ID: !Ref BijliGuardUserPool
+        COGNITO_CLIENT_ID: !Ref BijliGuardUserPoolClient
+        COGNITO_REGION: !Sub '${AWS::Region}'
+        LOCAL_AUTH_ENABLED: 'false'
 
 Resources:
   BillsBucket:
@@ -67,6 +71,50 @@ Resources:
     Properties:
       DisplayName: BijliGuard Slab Jump Alerts
 
+  BijliGuardUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      MfaConfiguration: OPTIONAL
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+
+  BijliGuardUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-spa-client'
+      UserPoolId: !Ref BijliGuardUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AccessTokenValidity: 30
+      IdTokenValidity: 30
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  BijliGuardAdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admins
+      UserPoolId: !Ref BijliGuardUserPool
+      Description: Administrators allowed to inspect sanitized BijliGuard operational telemetry logs
+
   BijliGuardApi:
     Type: AWS::Serverless::Api
     Properties:
@@ -75,6 +123,27 @@ Resources:
         AllowMethods: "'GET,POST,OPTIONS'"
         AllowHeaders: "'Content-Type,Authorization'"
         AllowOrigin: !Sub "'${AllowedOrigin}'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt BijliGuardUserPool.Arn
+            Identity:
+              Header: Authorization
+            AuthorizationScopes:
+              - aws.cognito.signin.user.admin
+      GatewayResponses:
+        UNAUTHORIZED:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        ACCESS_DENIED:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
 
   BijliGuardFunction:
     Type: AWS::Serverless::Function
@@ -112,6 +181,46 @@ Resources:
               # Textract DetectDocumentText requires '*' as AWS does not support resource-level ARNs for this action
               Resource: '*'
       Events:
+        PublicHealth:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /api/health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        PublicAuthConfig:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /api/auth/config
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        PublicTariffs:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /api/tariffs
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        PublicSampleBills:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /api/sample-bills
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        PublicBillCalc:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /api/bill-calc
+            Method: GET
+            Auth:
+              Authorizer: NONE
         ApiProxy:
           Type: Api
           Properties:
@@ -160,3 +269,9 @@ Outputs:
   WatchdogFunctionName:
     Description: Daily EventBridge watchdog Lambda function name
     Value: !Ref DailyColdWaveWatchdog
+  CognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID for production authentication
+    Value: !Ref BijliGuardUserPool
+  CognitoClientId:
+    Description: Amazon Cognito App Client ID (public SPA client without client secret)
+    Value: !Ref BijliGuardUserPoolClient

@@ -5,8 +5,24 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app import app
+import app as app_module
+import auth as auth_module
+import aws_services
 from tariff_engine import project_monthly_curve
+
+
+def _auth_local_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("BIJLIGUARD_FORCE_LOCAL", "1")
+    monkeypatch.setenv("AWS_MODE", "local")
+    monkeypatch.setenv("LOCAL_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LOCAL_AUTH_SECRET", "batch2c_test_local_secret_minimum_32chars")
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
+    monkeypatch.setattr(app_module, "aws", aws_services.AWSContext())
+    tokens = auth_module.issue_local_tokens(user_sub="local_batch2c", email="b2c@example.com", username="B2C", live_mode_override=False)
+    client = TestClient(app_module.app)
+    client.headers.update({"Authorization": f"Bearer {tokens['access_token']}"})
+    return client
 
 
 def _assert_series_invariants(proj: dict, expected_days_elapsed: int, expected_cycle_days: int, expected_units_so_far: float) -> None:
@@ -86,8 +102,8 @@ def test_series_separation_near_and_on_final_day(days_elapsed: int, units_so_far
 
 
 @pytest.mark.parametrize("sample_id", ["delhi_200_cliff", "noida_shared_flat", "pg_submeter_budget"])
-def test_api_sample_bills_series_separation(sample_id: str) -> None:
-    client = TestClient(app)
+def test_api_sample_bills_series_separation(sample_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _auth_local_client(monkeypatch)
     rs = client.post(f"/api/sample-bills/{sample_id}/load")
     assert rs.status_code == 200
     s = rs.json()["sample"]
@@ -125,8 +141,8 @@ def test_api_sample_bills_series_separation(sample_id: str) -> None:
     )
 
 
-def test_missing_current_reading_rejected_without_fabricating_series() -> None:
-    client = TestClient(app)
+def test_missing_current_reading_rejected_without_fabricating_series(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _auth_local_client(monkeypatch)
     r = client.post(
         "/api/analyze",
         json={

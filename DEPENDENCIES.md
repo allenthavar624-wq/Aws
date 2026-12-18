@@ -50,8 +50,10 @@ chmod +x setup.sh
 | `python-multipart` | `>=0.0.12,<1.0.0` | `0.0.36` | Multipart form handling for electricity bill file uploads |
 | `pydantic` | `>=2.9.0,<3.0.0` | `2.14.4` | Request schema & validator enforcement |
 | `pillow` | `>=11.0.0,<14.0.0` | `13.0.0` | Generates demo electricity bill `.png` images |
-| `pytest` | `>=8.0.0,<10.0.0` | `9.2.0` | Unit & regression test suite (`66` tests across Batches 2A–4A) |
+| `pytest` | `>=8.0.0,<10.0.0` | `9.2.0` | Unit, regression & security test suite (`91` tests across Batches 2A–4C) |
 | `PyYAML` | `>=6.0,<7.0` | `6.0.5` | Static validation of `template.yaml` in deployment readiness tests |
+| `PyJWT` | `>=2.9.0,<3.0.0` | `2.15.1` | Cognito RS256 JWKS JWT verification & opt-in local-dev HS256 JWT tokens |
+| `cryptography` | `>=43.0.0,<52.0.0` | `51.0.1` | RSA public-key / JWK signature verification backing `PyJWT` |
 | `mangum` *(Lambda deploy)* | `>=0.19.0,<1.0.0` | Declared in `requirements.txt` *(not installed in local Windows `.venv`; packaged during `sam build`)* | ASGI adapter in `lambda_handler.py` for AWS API Gateway + Lambda |
 
 > For the complete frozen list including all 65 transitive Python dependencies (`botocore==1.45.3`, `cryptography==51.0.1`, `mcp==2.3.0`, `opentelemetry-*`, `pydantic_core==2.50.5`, `starlette==1.10.0`, etc.), inspect [`backend/requirements-lock.txt`](backend/requirements-lock.txt).

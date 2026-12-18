@@ -128,12 +128,31 @@ def simulate_tariff_saving(
     target_limit_units: float,
     remaining_days: int,
     flat_rate_override: float | None = None,
+    billing_cycle_days: int = 30,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
 ) -> dict[str, Any]:
     """Compute exact daily heater minutes to trim so household stays below the tariff cliff."""
     if projected_units < 0 or sanctioned_kw <= 0 or heater_watts <= 0 or target_limit_units <= 0:
         raise ValueError("Invalid tariff saving simulation parameters.")
-    current_bill = calculate_bill(projected_units, sanctioned_kw, tariff_id, flat_rate_override=flat_rate_override)
-    safe_bill = calculate_bill(min(projected_units, target_limit_units), sanctioned_kw, tariff_id, flat_rate_override=flat_rate_override)
+    current_bill = calculate_bill(
+        projected_units,
+        sanctioned_kw,
+        tariff_id,
+        flat_rate_override=flat_rate_override,
+        billing_cycle_days=billing_cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+    )
+    safe_bill = calculate_bill(
+        min(projected_units, target_limit_units),
+        sanctioned_kw,
+        tariff_id,
+        flat_rate_override=flat_rate_override,
+        billing_cycle_days=billing_cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+    )
 
     excess_units = max(0.0, projected_units - target_limit_units)
     daily_kwh_to_save = excess_units / max(1, remaining_days)
@@ -147,6 +166,8 @@ def simulate_tariff_saving(
         "projected_bill_inr": current_bill["total_inr"],
         "safe_target_bill_inr": safe_bill["total_inr"],
         "potential_rupee_saving": round(max(0.0, current_bill["total_inr"] - safe_bill["total_inr"]), 2),
+        "variable_charges_unavailable": current_bill.get("variable_charges_unavailable", []),
+        "is_estimate": current_bill.get("is_estimate", False),
     }
 
 
@@ -155,15 +176,19 @@ def _build_registered_tools(
     history_reader: Callable[[str, int], dict[str, Any]] | None = None,
 ) -> list[Any]:
     """Build deterministic, read-only Strands tools strictly scoped to the active household."""
-    scoped_hh_id = str(context_snapshot.get("household_id") or "").strip() or "current_household"
+    scoped_hh_id = str(context_snapshot.get("household_id") or "").strip() or None
     default_tariff_id = str(context_snapshot.get("tariff_id") or "DELHI_BSES")
     default_sanctioned_kw = float(context_snapshot.get("sanctioned_kw") or 2.0)
     default_flat_rate = context_snapshot.get("flat_rate_override")
     default_budget_cap = context_snapshot.get("budget_cap_units")
+    default_cycle_days = int(context_snapshot.get("billing_cycle_days") or 30)
+    default_phase = context_snapshot.get("connection_phase")
+    default_fac = context_snapshot.get("fac_per_unit")
 
     def _check_household_scope(requested_hh_id: str | None) -> str | None:
-        if requested_hh_id and requested_hh_id.strip() and requested_hh_id.strip() != scoped_hh_id:
-            return "Access denied: cannot inspect another household's records."
+        if requested_hh_id and requested_hh_id.strip():
+            if not scoped_hh_id or requested_hh_id.strip() != scoped_hh_id:
+                return "Access denied: cannot inspect another household's records."
         return None
 
     def _validate_tariff(tid: str) -> str | None:
@@ -203,8 +228,11 @@ def _build_registered_tools(
         tariff_id: str | None = None,
         sanctioned_kw: float | None = None,
         flat_rate_override: float | None = None,
+        billing_cycle_days: int | None = None,
+        connection_phase: int | None = None,
+        fac_per_unit: float | None = None,
     ) -> dict[str, Any]:
-        """Compute exact DISCOM progressive slab energy charge, fixed charge, taxes, and subsidy for given kWh units."""
+        """Compute exact DISCOM progressive slab energy charge, wheeling, fixed charge, FAC (if given), taxes, and subsidy for kWh units."""
         tid = (tariff_id or default_tariff_id).strip()
         err = _validate_tariff(tid)
         if err:
@@ -212,14 +240,29 @@ def _build_registered_tools(
         try:
             u = float(units)
             kw = float(sanctioned_kw if sanctioned_kw is not None else default_sanctioned_kw)
+            c_days = int(billing_cycle_days if billing_cycle_days is not None else default_cycle_days)
+            phase = int(connection_phase) if connection_phase is not None else default_phase
+            fac = float(fac_per_unit) if fac_per_unit is not None else default_fac
             if u < 0 or u > 50000:
                 return {"error": "units must be between 0 and 50000."}
             if kw <= 0 or kw > 200:
                 return {"error": "sanctioned_kw must be between 0.1 and 200."}
+            if c_days < 1 or c_days > 65:
+                return {"error": "billing_cycle_days must be between 1 and 65."}
+            if phase is not None and phase not in (1, 3):
+                return {"error": "connection_phase must be 1 or 3."}
             rate_ov = flat_rate_override if flat_rate_override is not None else default_flat_rate
             if rate_ov is not None and float(rate_ov) <= 0:
                 return {"error": "flat_rate_override must be positive."}
-            return calculate_bill(units=u, sanctioned_kw=kw, tariff_id=tid, flat_rate_override=rate_ov)
+            return calculate_bill(
+                units=u,
+                sanctioned_kw=kw,
+                tariff_id=tid,
+                flat_rate_override=rate_ov,
+                billing_cycle_days=c_days,
+                connection_phase=phase,
+                fac_per_unit=fac,
+            )
         except Exception as exc:
             return {"error": str(exc)}
 
@@ -231,6 +274,9 @@ def _build_registered_tools(
         sanctioned_kw: float | None = None,
         flat_rate_override: float | None = None,
         budget_cap_units: float | None = None,
+        billing_cycle_days: int | None = None,
+        connection_phase: int | None = None,
+        fac_per_unit: float | None = None,
     ) -> dict[str, Any]:
         """Check whether projected monthly units cross an uncrossed subsidy cliff or higher DISCOM slab threshold."""
         if not context_snapshot.get("has_measured_reading") and (units_used_so_far is None or projected_units is None):
@@ -246,6 +292,9 @@ def _build_registered_tools(
             used = float(units_used_so_far if units_used_so_far is not None else context_snapshot.get("units_used_so_far") or 0.0)
             proj = float(projected_units if projected_units is not None else context_snapshot.get("projected_units") or 0.0)
             kw = float(sanctioned_kw if sanctioned_kw is not None else default_sanctioned_kw)
+            c_days = int(billing_cycle_days if billing_cycle_days is not None else default_cycle_days)
+            phase = int(connection_phase) if connection_phase is not None else default_phase
+            fac = float(fac_per_unit) if fac_per_unit is not None else default_fac
             if used < 0 or proj < 0 or kw <= 0:
                 return {"error": "Consumption and sanctioned_kw must be valid non-negative numbers."}
             return engine_evaluate_tariff_cliff_risk(
@@ -255,6 +304,9 @@ def _build_registered_tools(
                 sanctioned_kw=kw,
                 flat_rate_override=flat_rate_override if flat_rate_override is not None else default_flat_rate,
                 budget_cap_units=budget_cap_units if budget_cap_units is not None else default_budget_cap,
+                billing_cycle_days=c_days,
+                connection_phase=phase,
+                fac_per_unit=fac,
             )
         except Exception as exc:
             return {"error": str(exc)}
@@ -297,6 +349,8 @@ def _build_registered_tools(
                 geyser_reduction_mins_day=g_cut,
                 flat_rate_override=default_flat_rate,
                 budget_cap_units=default_budget_cap,
+                connection_phase=default_phase,
+                fac_per_unit=default_fac,
             )
             return {
                 "projected_units": res["projected_bill"]["units"],
@@ -391,6 +445,8 @@ def _build_registered_tools(
                 roommates=roommates,
                 cycle_days=cycle,
                 flat_rate_override=default_flat_rate,
+                connection_phase=default_phase,
+                fac_per_unit=default_fac,
             )
         except Exception as exc:
             return {"error": str(exc)}
@@ -404,7 +460,7 @@ def _build_registered_tools(
         scope_err = _check_household_scope(household_id)
         if scope_err:
             return {"error": scope_err}
-        if history_reader is None:
+        if not scoped_hh_id or history_reader is None:
             return {"count": 0, "items": [], "note": "Historical reader not attached in this context."}
         try:
             bounded_limit = max(1, min(MAX_HISTORY_ITEMS_FOR_LLM, int(limit)))
@@ -544,10 +600,9 @@ def _validate_agent_output(
 
     # Cross-household leak guard
     mentioned_hh = re.findall(r"\bhh_[a-zA-Z0-9_-]+\b", cleaned)
-    if scoped_household_id:
-        for hh in mentioned_hh:
-            if hh != scoped_household_id:
-                return False, "cross_household_leak_blocked"
+    for hh in mentioned_hh:
+        if not scoped_household_id or hh != scoped_household_id:
+            return False, "cross_household_leak_blocked"
 
     # Prevent LLM from inventing tariffs, unit projections, or rupee savings without calling deterministic tools
     if has_structured_metrics and not tools_used:
@@ -643,6 +698,11 @@ def _build_deterministic_fallback_answer(
 
     if reconciliation.get("phantom_load_warning") and "weather" not in q_lower:
         parts.append(f"Alert: {reconciliation['phantom_load_warning']}")
+    if saving_plan.get("variable_charges_unavailable"):
+        missing_str = ", ".join(saving_plan["variable_charges_unavailable"])
+        parts.append(
+            f"Note: Bill is an estimate because variable charge(s) [{missing_str}] are unavailable without the latest notified circular rate."
+        )
 
     reason_labels = {
         "missing_model_configuration": "Bedrock model ID not configured",
@@ -695,6 +755,8 @@ def run_energy_detective(
     history_reader: Callable[[str, int], dict[str, Any]] | None = None,
     model_override: Model | None = None,
     timeout_seconds: float | None = None,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
 ) -> dict[str, Any]:
     """Run BijliGuard's Strands Agent with registered deterministic tools & safe Bedrock fallback."""
     reconciliation: dict[str, Any] | None = None
@@ -720,6 +782,9 @@ def run_energy_detective(
             target_limit_units=target_limit_units,
             remaining_days=remaining_days,
             flat_rate_override=flat_rate_override,
+            billing_cycle_days=billing_cycle_days,
+            connection_phase=connection_phase,
+            fac_per_unit=fac_per_unit,
         )
         if household_mode == "SHARED_FLAT" and roommates:
             flatmate_split = _compute_fair_flatmate_split(
@@ -729,10 +794,12 @@ def run_energy_detective(
                 roommates=roommates,
                 cycle_days=billing_cycle_days,
                 flat_rate_override=flat_rate_override,
+                connection_phase=connection_phase,
+                fac_per_unit=fac_per_unit,
             )
 
     context_snapshot: dict[str, Any] = {
-        "household_id": household_id or "active_household",
+        "household_id": (household_id or "").strip() or None,
         "tariff_id": tariff_id,
         "household_mode": household_mode,
         "sanctioned_kw": sanctioned_kw,
@@ -764,6 +831,8 @@ def run_energy_detective(
         "weather_summary": weather_summary,
         "whatif_summary": whatif_summary,
         "cold_wave_multipliers": cold_wave_multipliers,
+        "connection_phase": connection_phase,
+        "fac_per_unit": fac_per_unit,
     }
 
     tools = _build_registered_tools(context_snapshot, history_reader=history_reader)
@@ -785,12 +854,15 @@ def run_energy_detective(
         system_prompt = (
             "You are BijliGuard Energy Detective, a practical Indian electricity bill advisor built with Strands Agents. "
             "CRITICAL RULES: "
-            "1. You MUST call the registered tools to obtain every kWh, tariff slab, cliff risk, What-If savings, weather, "
-            "history, and flatmate split figure. NEVER compute or invent rupee amounts, unit projections, or tariff rates yourself. "
-            "2. If has_measured_reading is false, explicitly state that a current meter reading is needed before predicting units or bills "
+            "1. You MUST call the registered tools to obtain every kWh, tariff slab, wheeling charge, fixed charge, "
+            "electricity duty, FAC, cliff risk, What-If savings, weather, history, and flatmate split figure. "
+            "NEVER compute or invent rupee amounts, variable FAC rates, unit projections, or tariff rates yourself. "
+            "2. If a tool reports variable_charges_unavailable (e.g., Maharashtra FAC cannot be determined without the latest monthly circular), "
+            "clearly explain that the bill excludes that unavailable variable charge and is an estimate. "
+            "3. If has_measured_reading is false, explicitly state that a current meter reading is needed before predicting units or bills "
             "(you may still look up general DISCOM tariff rules via analyze_tariff_slab if asked). "
-            "3. Only discuss the active household's data returned by tools. Do not generate code or attempt writes. "
-            "4. Respond concisely (2-4 crisp sentences using ₹ and kWh units)."
+            "4. Only discuss the active household's data returned by tools. Do not generate code or attempt writes. "
+            "5. Respond concisely (2-4 crisp sentences using ₹ and kWh units)."
         )
         agent = Agent(
             model=model_instance,
@@ -902,6 +974,8 @@ def _compute_fair_flatmate_split(
     roommates: list[dict[str, Any]],
     cycle_days: int = 30,
     flat_rate_override: float | None = None,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
 ) -> dict[str, Any]:
     """Separate baseline shared units equally and allocate individual winter appliance spike fairly."""
     if not roommates:
@@ -914,6 +988,9 @@ def _compute_fair_flatmate_split(
         sanctioned_kw,
         tariff_id,
         flat_rate_override=flat_rate_override,
+        billing_cycle_days=cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
     )
     total_bill = float(bill_info["total_inr"])
     n = len(roommates)
@@ -964,6 +1041,9 @@ def _compute_fair_flatmate_split(
             sanctioned_kw,
             tariff_id,
             flat_rate_override=flat_rate_override,
+            billing_cycle_days=cycle_days,
+            connection_phase=connection_phase,
+            fac_per_unit=fac_per_unit,
         )["total_inr"]
     )
     individual_pool_bill = max(0.0, total_bill - baseline_bill)

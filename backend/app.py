@@ -10,13 +10,31 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from agent_detective import run_energy_detective
-from aws_services import AWSContext, AWSServiceError, InvalidPaginationTokenError, generate_sample_bill_png
+from auth import (
+    AuthError,
+    AuthUser,
+    get_public_auth_config,
+    hash_password,
+    is_local_auth_enabled,
+    issue_local_tokens,
+    validate_email_and_password,
+    verify_bearer_token,
+    verify_local_jwt,
+    verify_password,
+)
+from aws_services import (
+    AWSContext,
+    AWSServiceError,
+    HouseholdAccessDeniedError,
+    InvalidPaginationTokenError,
+    generate_sample_bill_png,
+)
 from tariff_engine import TARIFF_REGISTRY, calculate_bill, list_tariffs, project_monthly_curve
 from weather import fetch_cold_wave_forecast
 
@@ -195,11 +213,15 @@ class AnalyzeRequest(BaseModel):
     geyser_reduction_mins_day: int | None = Field(None, ge=0)
     flat_rate_override: float | None = Field(None, gt=0)
     budget_cap_units: float | None = Field(None, gt=0)
+    connection_phase: int | None = Field(None)
+    fac_per_unit: float | None = Field(None, ge=-5.0, le=20.0)
 
     @model_validator(mode="after")
     def validate_meter_and_cycle(self) -> "AnalyzeRequest":
         if not self.tariff_id or not self.tariff_id.strip():
             raise ValueError("Please select your DISCOM / State Tariff Rule before analyzing.")
+        if self.connection_phase is not None and self.connection_phase not in (1, 3):
+            raise ValueError("Connection phase must be 1 (Single Phase) or 3 (Three Phase).")
         if self.current_meter_reading < self.last_bill_closing_reading:
             raise ValueError(
                 f"Current meter reading ({self.current_meter_reading:g} kWh) cannot be lower than "
@@ -239,9 +261,13 @@ class DetectiveRequest(BaseModel):
     weather_summary: dict[str, Any] | None = None
     whatif_summary: dict[str, Any] | None = None
     cold_wave_multipliers: list[float] | None = None
+    connection_phase: int | None = Field(None)
+    fac_per_unit: float | None = Field(None, ge=-5.0, le=20.0)
 
     @model_validator(mode="after")
     def validate_detective_request(self) -> "DetectiveRequest":
+        if self.connection_phase is not None and self.connection_phase not in (1, 3):
+            raise ValueError("Connection phase must be 1 (Single Phase) or 3 (Three Phase).")
         if self.question is not None:
             q_clean = self.question.strip()
             if not q_clean:
@@ -261,7 +287,7 @@ class DetectiveRequest(BaseModel):
 
 
 class AlertRequest(BaseModel):
-    household_id: str = "demo-household"
+    household_id: str = Field(..., min_length=3, max_length=80)
     contact_email: str | None = None
     tariff_name: str
     projected_units: float
@@ -271,22 +297,179 @@ class AlertRequest(BaseModel):
     potential_savings_inr: float
 
 
+class LocalRegisterRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=8, max_length=128)
+    username: str | None = Field(None, max_length=80)
+
+
+class LocalLoginRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class LocalRefreshRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=10, max_length=4096)
+
+
+class LocalLogoutRequest(BaseModel):
+    refresh_token: str | None = Field(None, max_length=4096)
+
+
+class HouseholdCreateRequest(BaseModel):
+    tariff_id: str = "DELHI_BSES"
+    household_mode: str = "OWN_HOME"
+    sanctioned_kw: float = Field(2.0, gt=0)
+    last_bill_closing_reading: float = Field(0.0, ge=0)
+    last_month_units: float = Field(0.0, ge=0)
+    billing_cycle_days: int = Field(30, ge=1, le=65)
+
+
+class HouseholdMemberAddRequest(BaseModel):
+    member_sub: str = Field(..., min_length=3, max_length=128)
+    member_email: str | None = Field(None, max_length=254)
+
+
+def get_current_user(authorization: str | None = Header(None)) -> AuthUser:
+    """Validate Authorization Bearer JWT and return verified caller identity."""
+    try:
+        return verify_bearer_token(authorization, live_mode_override=aws.live_mode)
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None,
+        ) from exc
+
+
+def require_admin_user(current_user: AuthUser = Depends(get_current_user)) -> AuthUser:
+    """Restrict operational telemetry/admin routes to explicit admin role or Cognito admins group."""
+    if "admin" not in current_user.roles and "admins" not in current_user.groups:
+        raise HTTPException(status_code=403, detail="Administrator role required.")
+    return current_user
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     aws.ensure_ready()
     missing_env = aws.missing_live_env_vars()
+    auth_cfg = get_public_auth_config(aws.live_mode)
     return {
         "status": "degraded" if missing_env else "ok",
         "aws_mode": "Live AWS" if aws.live_mode else "Local AWS (boto3 + Moto + Strands Agents)",
+        "auth_mode": auth_cfg["provider"],
         "missing_env_vars": missing_env,
-        "resources": {
-            "s3_bucket": aws.bills_bucket or None,
-            "dynamodb_table": aws.households_table or None,
-            "sns_topic_arn": aws.topic_arn or None,
-            "eventbridge_rule": "BijliGuardDailyColdWaveWatchdog",
-        },
-        "recent_aws_logs": aws.activity_log[:12],
     }
+
+
+@app.get("/api/auth/config")
+def auth_config() -> dict[str, Any]:
+    """Expose non-secret authentication configuration for Cognito or local dev mode."""
+    return get_public_auth_config(aws.live_mode)
+
+
+@app.post("/api/auth/register")
+def local_register(req: LocalRegisterRequest) -> dict[str, Any]:
+    """Opt-in local development user registration (blocked unconditionally in live AWS mode)."""
+    if not is_local_auth_enabled(aws.live_mode):
+        raise HTTPException(
+            status_code=403,
+            detail="Local registration is disabled. Use Amazon Cognito in live/production mode.",
+        )
+    try:
+        clean_email, password = validate_email_and_password(req.email, req.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    pw_hash = hash_password(password)
+    try:
+        user_rec = aws.create_local_user(clean_email, pw_hash, req.username)
+        tokens = issue_local_tokens(
+            user_sub=user_rec["user_sub"],
+            email=user_rec["email"],
+            username=user_rec["username"],
+            roles=("member",),
+            live_mode_override=aws.live_mode,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    tokens.pop("refresh_jti", None)
+    return tokens
+
+
+@app.post("/api/auth/login")
+def local_login(req: LocalLoginRequest) -> dict[str, Any]:
+    """Opt-in local development login (blocked unconditionally in live AWS mode)."""
+    if not is_local_auth_enabled(aws.live_mode):
+        raise HTTPException(
+            status_code=403,
+            detail="Local login is disabled. Use Amazon Cognito in live/production mode.",
+        )
+    clean_email = (req.email or "").strip().lower()
+    try:
+        user_rec = aws.get_local_user_by_email(clean_email)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    if not user_rec or not verify_password(req.password, str(user_rec.get("password_hash") or "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    roles_list = [str(r) for r in (user_rec.get("roles") or ["member"])]
+    try:
+        tokens = issue_local_tokens(
+            user_sub=str(user_rec["user_sub"]),
+            email=str(user_rec["email"]),
+            username=str(user_rec.get("username") or user_rec["email"]),
+            roles=tuple(roles_list),
+            live_mode_override=aws.live_mode,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    tokens.pop("refresh_jti", None)
+    return tokens
+
+
+@app.post("/api/auth/refresh")
+def local_refresh(req: LocalRefreshRequest) -> dict[str, Any]:
+    """Issue a new access/refresh pair for a non-revoked local development refresh token."""
+    if not is_local_auth_enabled(aws.live_mode):
+        raise HTTPException(status_code=403, detail="Local token refresh is disabled in live AWS mode.")
+    try:
+        user = verify_local_jwt(req.refresh_token, expected_use="refresh", live_mode_override=aws.live_mode)
+        if not user.jti or aws.is_local_token_revoked(user.jti):
+            raise HTTPException(status_code=401, detail="Refresh token has been revoked or rotated.")
+        aws.revoke_local_token(user.jti, user.sub)
+        tokens = issue_local_tokens(
+            user_sub=user.sub,
+            email=user.email or "",
+            username=user.username or "",
+            roles=user.roles,
+            live_mode_override=aws.live_mode,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    tokens.pop("refresh_jti", None)
+    return tokens
+
+
+@app.post("/api/auth/logout")
+def local_logout(
+    req: LocalLogoutRequest | None = None,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Revoke local dev refresh token on sign-out."""
+    if req and req.refresh_token and is_local_auth_enabled(aws.live_mode):
+        try:
+            ref_user = verify_local_jwt(req.refresh_token, expected_use="refresh", live_mode_override=aws.live_mode)
+            if ref_user.sub == current_user.sub and ref_user.jti:
+                aws.revoke_local_token(ref_user.jti, current_user.sub)
+        except (AuthError, AWSServiceError):
+            pass
+    return {"status": "logged_out"}
 
 
 @app.get("/api/tariffs")
@@ -299,25 +482,131 @@ def get_sample_bills() -> dict[str, Any]:
     return {"samples": list(SAMPLE_BILLS.values())}
 
 
+@app.get("/api/households")
+def list_households(current_user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
+    """List households owned by or shared with the authenticated caller (uses Query, never Scan)."""
+    try:
+        items = aws.list_user_households(current_user.sub)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"households": items}
+
+
+@app.post("/api/households", status_code=201)
+def create_household_endpoint(
+    req: HouseholdCreateRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Explicitly create a new server-assigned household owned by the authenticated caller."""
+    try:
+        hh_id, profile = aws.create_household(
+            owner_sub=current_user.sub,
+            owner_email=current_user.email,
+            initial_payload={
+                "tariff_id": req.tariff_id,
+                "household_mode": req.household_mode,
+                "sanctioned_kw": req.sanctioned_kw,
+                "last_bill_closing_reading": req.last_bill_closing_reading,
+                "last_month_units": req.last_month_units,
+                "billing_cycle_days": req.billing_cycle_days,
+            },
+        )
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {
+        "household_id": hh_id,
+        "tariff_id": profile.get("tariff_id"),
+        "household_mode": profile.get("household_mode"),
+        "sanctioned_kw": profile.get("sanctioned_kw"),
+    }
+
+
+@app.post("/api/households/{household_id}/members")
+def add_member_endpoint(
+    household_id: str,
+    req: HouseholdMemberAddRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Allow household owner to authorize another authenticated user sub."""
+    try:
+        return aws.add_household_member(
+            household_id=household_id,
+            actor_sub=current_user.sub,
+            member_sub=req.member_sub,
+            member_email=req.member_email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/households/{household_id}/bills")
+def list_household_bills_endpoint(
+    household_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List uploaded bill document metadata for an authorized household."""
+    try:
+        docs = aws.list_bill_documents(household_id, current_user.sub)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"household_id": household_id, "documents": docs}
+
+
+@app.get("/api/households/{household_id}/bills/{doc_id}/url")
+def get_bill_presigned_url_endpoint(
+    household_id: str,
+    doc_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Issue a short-lived private S3 presigned URL strictly after verifying household ownership."""
+    try:
+        return aws.generate_bill_download_url(household_id, doc_id, current_user.sub, expires_in=300)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 @app.post("/api/sample-bills/{sample_id}/load")
-def load_sample_bill(sample_id: str) -> dict[str, Any]:
+def load_sample_bill(
+    sample_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
     sample = SAMPLE_BILLS.get(sample_id, SAMPLE_BILLS["delhi_200_cliff"])
     png_bytes = generate_sample_bill_png(sample["title"], sample["discom"], sample["bill_lines"])
+    hh_id = f"hh_{uuid.uuid4().hex[:12]}"
     try:
-        s3_key = aws.upload_bill_to_s3(f"{sample_id}.png", png_bytes, "image/png")
+        s3_key = aws.upload_bill_to_s3(f"{sample_id}.png", png_bytes, "image/png", household_id=hh_id)
         aws.log_event(
             "Amazon Textract",
             "AnalyzeDocument",
             f"Parsed {sample['discom']} bill: closing={sample['last_bill_closing_reading']} kWh, units={sample['last_month_units']}",
         )
-        household_id = f"hh_{sample_id}"
-        aws.save_household(household_id, sample)
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        sample_payload = {
+            **sample,
+            "bill_documents": [
+                {
+                    "doc_id": doc_id,
+                    "s3_key": s3_key,
+                    "filename": f"{sample_id}.png",
+                    "content_type": "image/png",
+                    "size_bytes": len(png_bytes),
+                }
+            ],
+        }
+        aws.create_household(
+            owner_sub=current_user.sub,
+            owner_email=current_user.email,
+            initial_payload=sample_payload,
+            household_id=hh_id,
+        )
     except AWSServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {
-        "household_id": household_id,
+        "household_id": hh_id,
+        "doc_id": doc_id,
         "sample": sample,
-        "s3_key": s3_key,
         "bill_preview_base64": base64.b64encode(png_bytes).decode("ascii"),
         "ocr_engine": "Amazon Textract (Sample Bill Pipeline)" if aws.live_mode else "S3 + Textract Pipeline (Local)",
     }
@@ -328,6 +617,8 @@ async def upload_bill(
     file: UploadFile = File(...),
     tariff_id: str | None = Form(None),
     user_selected_tariff: bool = Form(False),
+    household_id: str | None = Form(None),
+    current_user: AuthUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     raw_filename = Path(file.filename or "electricity_bill.png").name
     ext = Path(raw_filename).suffix.lower()
@@ -353,9 +644,18 @@ async def upload_bill(
             detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
         )
 
+    target_hh_id: str | None = (household_id or "").strip() or None
+    existing_profile: dict[str, Any] | None = None
+    if target_hh_id:
+        try:
+            existing_profile = aws.require_household_access(target_hh_id, current_user.sub)
+        except AWSServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    upload_hh_id = target_hh_id or f"hh_{uuid.uuid4().hex[:12]}"
     filename = raw_filename
     try:
-        s3_key = aws.upload_bill_to_s3(filename, content, content_type or "application/octet-stream")
+        s3_key = aws.upload_bill_to_s3(filename, content, content_type or "application/octet-stream", household_id=upload_hh_id)
         parsed = aws.parse_bill_bytes(s3_key, content, filename)
     except AWSServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -374,21 +674,61 @@ async def upload_bill(
         else None
     )
 
-    household_id = f"hh_{uuid.uuid4().hex[:8]}"
+    doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+    doc_entry = {
+        "doc_id": doc_id,
+        "s3_key": s3_key,
+        "filename": parsed["filename"],
+        "content_type": content_type or "application/octet-stream",
+        "size_bytes": len(content),
+        "uploaded_by": current_user.sub,
+    }
+
     try:
-        aws.save_household(household_id, parsed)
+        if existing_profile is not None:
+            docs = list(existing_profile.get("bill_documents") or [])
+            docs.append(doc_entry)
+            aws.save_household(
+                upload_hh_id,
+                {**parsed, "bill_documents": docs},
+                expected_owner_sub=current_user.sub,
+            )
+        else:
+            aws.create_household(
+                owner_sub=current_user.sub,
+                owner_email=current_user.email,
+                initial_payload={**parsed, "bill_documents": [doc_entry]},
+                household_id=upload_hh_id,
+            )
     except AWSServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # Avoid exposing internal S3 object key publicly; clients request short-lived presigned URL via doc_id
+    safe_parsed = {k: v for k, v in parsed.items() if k != "s3_key"}
+    safe_parsed["doc_id"] = doc_id
     preview_b64 = base64.b64encode(content).decode("ascii") if filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) else None
     return {
-        "household_id": household_id,
-        "parsed": parsed,
+        "household_id": upload_hh_id,
+        "doc_id": doc_id,
+        "parsed": safe_parsed,
         "bill_preview_base64": preview_b64,
     }
 
 
 @app.post("/api/analyze")
-async def analyze(req: AnalyzeRequest) -> dict[str, Any]:
+async def analyze(
+    req: AnalyzeRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    hh_id = (req.household_id or "").strip() or None
+    if hh_id is not None:
+        try:
+            aws.require_household_access(hh_id, current_user.sub)
+        except HouseholdAccessDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except AWSServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     units_used_so_far = float(req.current_meter_reading) - float(req.last_bill_closing_reading)
     baseline_daily = max(0.5, float(req.last_month_units) / max(1, req.billing_cycle_days))
     weather = await fetch_cold_wave_forecast(req.tariff_id, days_elapsed=req.days_elapsed)
@@ -411,13 +751,27 @@ async def analyze(req: AnalyzeRequest) -> dict[str, Any]:
         geyser_reduction_mins_day=req.geyser_reduction_mins_day,
         flat_rate_override=req.flat_rate_override,
         budget_cap_units=req.budget_cap_units,
+        connection_phase=req.connection_phase,
+        fac_per_unit=req.fac_per_unit,
     )
 
-    hh_id = req.household_id or f"hh_{req.tariff_id.lower()}"
     persistence_status = "saved"
     persistence_warning: str | None = None
     history_record_key: str | None = None
     try:
+        if hh_id is None:
+            hh_id, _ = aws.create_household(
+                owner_sub=current_user.sub,
+                owner_email=current_user.email,
+                initial_payload={
+                    "tariff_id": req.tariff_id,
+                    "household_mode": req.household_mode,
+                    "sanctioned_kw": req.sanctioned_kw,
+                    "last_bill_closing_reading": req.last_bill_closing_reading,
+                    "last_month_units": req.last_month_units,
+                    "billing_cycle_days": req.billing_cycle_days,
+                },
+            )
         save_res = aws.record_reading_and_analysis(
             household_id=hh_id,
             request_data=req.model_dump(),
@@ -431,7 +785,7 @@ async def analyze(req: AnalyzeRequest) -> dict[str, Any]:
         persistence_warning = str(exc)
 
     return {
-        "household_id": hh_id,
+        "household_id": hh_id or f"hh_{uuid.uuid4().hex[:12]}",
         "units_used_so_far": round(units_used_so_far, 1),
         "weather": weather,
         "projection": projection,
@@ -447,8 +801,10 @@ def household_history(
     limit: int = Query(20, ge=1, le=100),
     next_token: str | None = Query(None),
     newest_first: bool = Query(False),
+    current_user: AuthUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     try:
+        aws.require_household_access(household_id, current_user.sub)
         return aws.get_household_history(
             household_id=household_id,
             limit=limit,
@@ -462,13 +818,28 @@ def household_history(
 
 
 @app.post("/api/detective")
-async def detective(req: DetectiveRequest) -> dict[str, Any]:
-    scoped_hh_id = (req.household_id or f"hh_{req.tariff_id.lower()}").strip()
+async def detective(
+    req: DetectiveRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    scoped_hh_id = (req.household_id or "").strip() or None
+    verified_profile: dict[str, Any] | None = None
+    if scoped_hh_id is not None:
+        try:
+            verified_profile = aws.require_household_access(scoped_hh_id, current_user.sub)
+        except AWSServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # Use stored authorized roommates when client does not supply explicit edits
+    effective_roommates = req.roommates
+    if not effective_roommates and verified_profile and isinstance(verified_profile.get("roommates"), list):
+        effective_roommates = verified_profile["roommates"]
 
     def _read_scoped_history(requested_hh: str, limit: int) -> dict[str, Any]:
-        if requested_hh.strip() != scoped_hh_id:
+        if not scoped_hh_id or requested_hh.strip() != scoped_hh_id:
             return {"error": "Cross-household history access denied.", "items": []}
         try:
+            aws.require_household_access(scoped_hh_id, current_user.sub)
             return aws.get_household_history(
                 household_id=scoped_hh_id,
                 limit=min(5, max(1, int(limit))),
@@ -492,7 +863,7 @@ async def detective(req: DetectiveRequest) -> dict[str, Any]:
             kettle_or_iron_uses_per_day=req.kettle_or_iron_uses_per_day,
             ac_switched_off=req.ac_switched_off,
             household_mode=req.household_mode,
-            roommates=req.roommates,
+            roommates=effective_roommates,
             billing_cycle_days=req.billing_cycle_days,
             flat_rate_override=req.flat_rate_override,
             household_id=scoped_hh_id,
@@ -506,7 +877,9 @@ async def detective(req: DetectiveRequest) -> dict[str, Any]:
             weather_summary=req.weather_summary,
             whatif_summary=req.whatif_summary,
             cold_wave_multipliers=req.cold_wave_multipliers,
-            history_reader=_read_scoped_history,
+            history_reader=_read_scoped_history if scoped_hh_id else None,
+            connection_phase=req.connection_phase,
+            fac_per_unit=req.fac_per_unit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -525,7 +898,24 @@ async def detective(req: DetectiveRequest) -> dict[str, Any]:
 
 
 @app.post("/api/alerts/trigger")
-def trigger_alert(req: AlertRequest) -> dict[str, Any]:
+def trigger_alert(
+    req: AlertRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        aws.require_household_access(req.household_id, current_user.sub)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    contact = req.contact_email.strip() if req.contact_email and req.contact_email.strip() else None
+    if contact:
+        is_admin = "admin" in current_user.roles or "admins" in current_user.groups
+        if not is_admin and (not current_user.email or contact.lower() != current_user.email.lower()):
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot subscribe an email address belonging to another user.",
+            )
+
     cliff_msg = f"around Day {req.cliff_day}" if req.cliff_day else "soon"
     subject = f"BijliGuard Alert: Slab Jump Risk ({int(req.projected_units)} units projected)"
     message = (
@@ -536,16 +926,21 @@ def trigger_alert(req: AlertRequest) -> dict[str, Any]:
         f"Estimated bill: ₹{req.projected_bill_inr:.0f}.\n"
         f"Tip: Use BijliGuard What-If sliders to save up to ₹{req.potential_savings_inr:.0f} before cycle end."
     )
-    aws.log_event("Amazon EventBridge", "InvokeWatchdog", f"Evaluated cold-wave trigger for {req.household_id}")
+    aws.log_event("Amazon EventBridge", "InvokeWatchdog", f"Evaluated cold-wave trigger for user {_mask_short(current_user.sub)}")
     try:
-        sns_res = aws.publish_slab_alert(subject=subject, message=message, contact=req.contact_email)
+        sns_res = aws.publish_slab_alert(subject=subject, message=message, contact=contact)
     except AWSServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {"status": "sent", "alert": sns_res}
 
 
+def _mask_short(val: str) -> str:
+    import hashlib
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()[:8].upper()
+
+
 @app.get("/api/aws-logs")
-def aws_logs() -> dict[str, Any]:
+def aws_logs(_admin_user: AuthUser = Depends(require_admin_user)) -> dict[str, Any]:
     aws.ensure_ready()
     return {
         "aws_mode": "Live AWS" if aws.live_mode else "Local AWS (boto3 + Moto + Strands Agents)",
@@ -554,5 +949,19 @@ def aws_logs() -> dict[str, Any]:
 
 
 @app.get("/api/bill-calc")
-def quick_bill_calc(units: float, tariff_id: str = "DELHI_BSES", sanctioned_kw: float = 2.0) -> dict[str, Any]:
-    return calculate_bill(units=units, sanctioned_kw=sanctioned_kw, tariff_id=tariff_id)
+def quick_bill_calc(
+    units: float,
+    tariff_id: str = "DELHI_BSES",
+    sanctioned_kw: float = 2.0,
+    billing_cycle_days: int = 30,
+    connection_phase: int | None = None,
+    fac_per_unit: float | None = None,
+) -> dict[str, Any]:
+    return calculate_bill(
+        units=units,
+        sanctioned_kw=sanctioned_kw,
+        tariff_id=tariff_id,
+        billing_cycle_days=billing_cycle_days,
+        connection_phase=connection_phase,
+        fac_per_unit=fac_per_unit,
+    )

@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+import app as app_module
+import auth as auth_module
+import aws_services
 from agent_detective import _compute_fair_flatmate_split
-from app import app
 from tariff_engine import calculate_bill, project_monthly_curve
 
 
@@ -176,7 +178,7 @@ def test_flatmate_split_uses_actual_cycle_days_and_individual_wattages() -> None
     assert "28-day cycle" in split["allocation_method"]
 
 
-def test_flatmate_split_rejects_missing_or_invalid_roommate_usage() -> None:
+def test_flatmate_split_rejects_missing_or_invalid_roommate_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="Missing heater_watts"):
         _compute_fair_flatmate_split(
             projected_units=300.0,
@@ -185,9 +187,19 @@ def test_flatmate_split_rejects_missing_or_invalid_roommate_usage() -> None:
             roommates=[{"name": "Rohan", "heater_hours": 3.0}],
         )
 
-    client = TestClient(app)
+    monkeypatch.setenv("BIJLIGUARD_FORCE_LOCAL", "1")
+    monkeypatch.setenv("AWS_MODE", "local")
+    monkeypatch.setenv("LOCAL_AUTH_ENABLED", "true")
+    monkeypatch.setenv("LOCAL_AUTH_SECRET", "batch2b_test_local_secret_minimum_32chars")
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
+    monkeypatch.setattr(app_module, "aws", aws_services.AWSContext())
+
+    tokens = auth_module.issue_local_tokens(user_sub="local_batch2b", email="b2b@example.com", username="B2B", live_mode_override=False)
+    client = TestClient(app_module.app)
     r_bad = client.post(
         "/api/detective",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
         json={
             "extra_daily_kwh": 4.0,
             "projected_units": 350.0,
