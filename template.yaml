@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BijliGuard - Winter Heater & Geyser Slab-Jump Predictor
+  Built for Winter Hacks (Bharat Builds Tour - WeMakeDevs x AWS Builder Center)
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: 'http://localhost:5173'
+    Description: Allowed frontend origin for API Gateway CORS and FastAPI CORS (set to your Amplify or CloudFront URL when deploying)
+  BedrockModelId:
+    Type: String
+    Default: ''
+    Description: Optional Amazon Bedrock model ID for live Strands Agent LLM reasoning
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 512
+    Runtime: python3.12
+    Environment:
+      Variables:
+        AWS_MODE: 'live'
+        BILLS_BUCKET: !Ref BillsBucket
+        HOUSEHOLDS_TABLE: !Ref HouseholdsTable
+        ALERTS_TOPIC_ARN: !Ref SlabAlertsTopic
+        ALLOWED_ORIGINS: !Ref AllowedOrigin
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+Resources:
+  BillsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['Content-Type', 'Authorization']
+            AllowedMethods: [GET, PUT, POST]
+            AllowedOrigins: [!Ref AllowedOrigin]
+
+  HouseholdsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: household_id
+          AttributeType: S
+        - AttributeName: record_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: household_id
+          KeyType: HASH
+        - AttributeName: record_key
+          KeyType: RANGE
+
+  SlabAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: BijliGuard Slab Jump Alerts
+
+  BijliGuardApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+
+  BijliGuardFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: lambda_handler.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::${BillsBucket}/*'
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt HouseholdsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+                - sns:Subscribe
+              Resource: !Ref SlabAlertsTopic
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*'
+                - !Sub 'arn:${AWS::Partition}:bedrock:*:*:inference-profile/*'
+            - Effect: Allow
+              Action:
+                - textract:DetectDocumentText
+              # Textract DetectDocumentText requires '*' as AWS does not support resource-level ARNs for this action
+              Resource: '*'
+      Events:
+        ApiProxy:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BijliGuardApi
+            Path: /{proxy+}
+            Method: ANY
+
+  DailyColdWaveWatchdog:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: watchdog_handler.check_all_households
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt HouseholdsTable.Arn
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref SlabAlertsTopic
+      Events:
+        DailyMorningCheck:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 day)
+            Description: Check Open-Meteo cold-wave forecasts against household burn rates and notify before slab jump
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${BijliGuardApi}.execute-api.${AWS::Region}.amazonaws.com/prod/'
+  BillsBucketName:
+    Value: !Ref BillsBucket
+  HouseholdsTableName:
+    Value: !Ref HouseholdsTable
+  SlabAlertsTopicArn:
+    Value: !Ref SlabAlertsTopic
+  ApiFunctionName:
+    Description: Main API Lambda function name
+    Value: !Ref BijliGuardFunction
+  WatchdogFunctionName:
+    Description: Daily EventBridge watchdog Lambda function name
+    Value: !Ref DailyColdWaveWatchdog

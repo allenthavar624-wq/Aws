@@ -1,0 +1,194 @@
+export interface TariffConfig {
+  id: string;
+  name: string;
+  city: string;
+  fixed_charge_per_kw: number;
+  duty_pct: number;
+  surcharge_pct: number;
+  subsidy_rule: {
+    type: string;
+    limit_units: number;
+    label: string;
+  };
+  slabs: Array<{ up_to: number | null; rate: number }>;
+}
+
+export interface SampleBill {
+  id: string;
+  title: string;
+  subtitle: string;
+  discom: string;
+  tariff_id: string;
+  household_mode: string;
+  sanctioned_kw: number;
+  last_bill_closing_reading: number;
+  last_month_units: number;
+  billing_cycle_days: number;
+  suggested_days_elapsed: number;
+  suggested_current_reading: number;
+  away_days: number;
+  flat_rate_override?: number;
+  budget_cap_units?: number;
+  default_answers: {
+    heater_hours_per_night: number;
+    heater_watts: number;
+    geyser_extra_mins: number;
+    kettle_or_iron_uses_per_day: number;
+    ac_switched_off: boolean;
+  };
+  roommates?: Array<{ name: string; heater_hours: number; heater_watts?: number }>;
+}
+
+export interface BillCalculation {
+  tariff_id: string;
+  tariff_name: string;
+  units: number;
+  energy_charge_inr: number;
+  fixed_charge_inr: number;
+  duty_and_surcharge_inr: number;
+  subsidy_saved_inr: number;
+  total_inr: number;
+  effective_rate: number;
+  cliff_limit_units: number;
+  cliff_label: string;
+  cliff_jump_penalty_inr: number;
+  slab_lines: Array<{ range: string; units: number; rate: number; charge_inr: number }>;
+}
+
+export interface AnalyzeResponse {
+  household_id: string;
+  units_used_so_far: number;
+  persistence_status?: 'saved' | 'deduplicated' | 'error';
+  persistence_warning?: string | null;
+  history_record_key?: string | null;
+  weather: {
+    source: string;
+    city: string;
+    observed_avg_min_c?: number | null;
+    avg_night_min_c: number | null;
+    cold_wave_alert: boolean;
+    days: Array<{
+      date: string;
+      min_temp_c: number;
+      max_temp_c: number;
+      multiplier: number;
+      severity: string;
+    }>;
+  };
+  projection: {
+    days_elapsed: number;
+    cycle_days: number;
+    actual_daily_kwh: number;
+    baseline_daily_kwh: number;
+    extra_winter_daily_kwh: number;
+    pace_increase_pct: number;
+    cliff_limit_units: number;
+    cliff_day_projected: number | null;
+    cliff_day_optimized: number | null;
+    baseline_bill: BillCalculation;
+    projected_bill: BillCalculation;
+    optimized_bill: BillCalculation;
+    potential_savings_inr: number;
+    whatif?: {
+      heater_watts: number;
+      heater_kw: number;
+      heater_reduction_hours_day: number;
+      heater_reduction_kwh_day: number;
+      geyser_reduction_kwh_day: number;
+      base_load_daily_kwh: number;
+    };
+    series: Array<{
+      day: number;
+      label: string;
+      baseline_kwh: number;
+      actual_kwh: number | null;
+      predicted_kwh: number | null;
+      optimized_predicted_kwh: number | null;
+      projected_kwh: number;
+      optimized_kwh: number;
+      cliff_kwh: number;
+      point_type: 'actual_start' | 'elapsed_unmeasured' | 'transition' | 'predicted';
+      is_measured: boolean;
+    }>;
+  };
+}
+
+export interface DetectiveResponse {
+  answer?: string;
+  mode?: 'bedrock_agent' | 'deterministic_fallback';
+  tools_used?: string[];
+  model_id?: string | null;
+  fallback_used?: boolean;
+  fallback_reason?: string | null;
+  strands_mode: string;
+  reconciliation: {
+    extra_daily_kwh: number;
+    explained_daily_kwh: number;
+    unexplained_daily_kwh: number;
+    phantom_load_warning: string | null;
+    culprit_breakdown: Array<{ appliance: string; kwh_day: number; share_pct: number }>;
+  } | null;
+  saving_plan: {
+    excess_units_over_cliff: number;
+    daily_kwh_to_cut: number;
+    heater_minutes_to_cut_per_day: number;
+    projected_bill_inr: number;
+    safe_target_bill_inr: number;
+    potential_rupee_saving: number;
+  } | null;
+  coach_summary: string;
+  flatmate_split: {
+    total_projected_bill_inr: number;
+    shared_units_kwh?: number;
+    individual_units_kwh?: number;
+    baseline_shared_inr: number;
+    heater_spike_pool_inr: number;
+    cycle_days?: number;
+    allocation_method?: string;
+    members: Array<{
+      name: string;
+      heater_hours: number;
+      heater_watts?: number;
+      individual_kwh?: number;
+      base_share_inr: number;
+      heater_spike_share_inr: number;
+      fair_total_inr: number;
+      naive_equal_inr: number;
+      difference_inr: number;
+    }>;
+  } | null;
+}
+
+export interface AwsLogEntry {
+  timestamp: string;
+  service: string;
+  operation: string;
+  detail: string;
+  mode: string;
+}
+
+export interface MeterHistoryItem {
+  record_key: string;
+  timestamp: string;
+  household_id: string;
+  meter_reading: number;
+  previous_meter_reading?: number | null;
+  last_bill_closing_reading?: number | null;
+  units_consumed: number;
+  units_since_closing?: number | null;
+  billing_cycle_days?: number | null;
+  days_elapsed?: number | null;
+  tariff_id?: string | null;
+  projected_units?: number | null;
+  projected_bill_inr?: number | null;
+  analysis_record_key?: string | null;
+}
+
+export interface MeterHistoryResponse {
+  household_id: string;
+  order: 'chronological' | 'newest_first';
+  count: number;
+  items: MeterHistoryItem[];
+  next_token: string | null;
+  has_more: boolean;
+}

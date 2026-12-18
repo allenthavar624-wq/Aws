@@ -1,0 +1,14 @@
+PUNJAB STATE POWER CORPORATION LIMITED (PSPCL)
+Consumer Name: Harpreet Singh
+Address: Sector 34-A, Chandigarh / Ludhiana
+Account No: 3004829104
+Billing Period: 01-Nov-2026 to 30-Nov-2026 (30 Days)
+Sanctioned Load: 4.0 kW
+Category: Domestic Supply
+
+Previous Reading: 25100
+Closing Reading: 25360
+Units Consumed: 260
+Energy Charge: INR 1480.00
+Subsidy (<=300 Units): -INR 1480.00
+Net Amount Payable: INR 0.00

@@ -1,0 +1,5 @@
+-r requirements.txt
+uvicorn>=0.32.0,<1.0.0
+moto[s3,dynamodb,sns,events]>=5.0.0,<6.0.0
+pytest>=8.0.0,<10.0.0
+PyYAML>=6.0,<7.0

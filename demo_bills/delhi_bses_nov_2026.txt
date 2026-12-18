@@ -1,0 +1,15 @@
+BSES RAJDHANI POWER LIMITED - ELECTRICITY BILL
+Consumer Name: Ananya Verma
+Address: Pocket B-4, Vasant Kunj, New Delhi - 110070
+CA Number: 152849302
+Billing Period: 01-Nov-2026 to 30-Nov-2026 (30 Days)
+Sanctioned Load: 3.0 kW
+Category: Domestic
+
+Previous Reading: 18420
+Closing Reading: 18595
+Units Consumed: 175
+Fixed Charge: INR 150.00
+Energy Charge: INR 525.00
+Delhi Subsidy (<=200 Units): -INR 675.00
+Net Amount Payable: INR 0.00
