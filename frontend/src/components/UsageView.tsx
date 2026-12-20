@@ -51,6 +51,7 @@ interface UsageViewProps {
   applianceCatalog: ApplianceCatalogItem[]
   selectedAppliances: HouseholdApplianceConfig[]
   savedAppliances: HouseholdApplianceConfig[]
+  savedMeterProjectedUnits?: number | null
   isDemoSample: boolean
   appliancesLoading: boolean
   appliancesSaving: boolean
@@ -100,6 +101,7 @@ export function UsageView({
   applianceCatalog,
   selectedAppliances,
   savedAppliances,
+  savedMeterProjectedUnits = null,
   isDemoSample,
   appliancesLoading,
   appliancesSaving,
@@ -221,7 +223,7 @@ export function UsageView({
         selectedAppliances={selectedAppliances}
         savedAppliances={savedAppliances}
         billingCycleDays={billingCycleDays}
-        meterProjectedUnits={proj ? proj.projected_bill.units : null}
+        meterProjectedUnits={proj ? proj.projected_bill.units : savedMeterProjectedUnits}
         isDemoSample={isDemoSample}
         loading={appliancesLoading}
         saving={appliancesSaving}

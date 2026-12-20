@@ -1,7 +1,7 @@
 version = 0.1
 
 [default.build.parameters]
-use_container = true
+use_container = false
 cached = true
 parallel = true
 

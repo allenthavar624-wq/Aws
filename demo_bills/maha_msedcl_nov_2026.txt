@@ -1,0 +1,17 @@
+MAHARASHTRA STATE ELECTRICITY DISTRIBUTION CO. LTD. (MSEDCL / Mahavitaran)
+Consumer Name: Rohan Deshmukh
+Address: Flat 402, Kothrud, Pune, Maharashtra - 411038
+Consumer Number: 170048921543
+Billing Period: 01-Nov-2026 to 30-Nov-2026 (30 Days)
+Sanctioned Load: 3.0 kW
+Category: LT I(B) Residential (Single Phase)
+
+Previous Reading: 22140
+Closing Reading: 22360
+Units Consumed: 220
+Fixed Charge: INR 130.00
+Wheeling Charge: INR 352.00
+Energy Charge: INR 1692.00
+Electricity Duty (16%): INR 347.84
+FAC Note: Variable monthly FAC charged separately per applicable MERC circular
+Net Amount Payable (Excl. FAC): INR 2521.84

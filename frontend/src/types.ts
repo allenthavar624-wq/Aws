@@ -308,6 +308,10 @@ export interface HouseholdSummary {
   created_at?: string | null;
   tariff_id?: string | null;
   household_mode?: string | null;
+  sanctioned_kw?: number | null;
+  last_bill_closing_reading?: number | null;
+  last_month_units?: number | null;
+  billing_cycle_days?: number | null;
   latest_reading?: number | null;
   projected_bill_inr?: number | null;
 }

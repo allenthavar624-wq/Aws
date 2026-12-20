@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import {
   Activity,
   AlertCircle,
@@ -26,12 +26,16 @@ import {
   saveStoredSession,
 } from './auth'
 import type { UploadedBillSummary } from './components/BillUploadCard'
-import { BillsView } from './components/BillsView'
 import { OnboardingAuth } from './components/OnboardingAuth'
-import { SaveElectricityView, type ChatTurn } from './components/SaveElectricityView'
-import { SettingsView } from './components/SettingsView'
-import { UsageChart } from './components/UsageChart'
-import { UsageView } from './components/UsageView'
+import type { ChatTurn } from './components/SaveElectricityView'
+
+const BillsView = lazy(() => import('./components/BillsView').then((m) => ({ default: m.BillsView })))
+const SaveElectricityView = lazy(() =>
+  import('./components/SaveElectricityView').then((m) => ({ default: m.SaveElectricityView }))
+)
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
+const UsageChart = lazy(() => import('./components/UsageChart').then((m) => ({ default: m.UsageChart })))
+const UsageView = lazy(() => import('./components/UsageView').then((m) => ({ default: m.UsageView })))
 import type {
   AnalyzeResponse,
   ApplianceCatalogItem,
@@ -77,7 +81,7 @@ export default function App() {
   const [tariffs, setTariffs] = useState<TariffConfig[]>([])
   const [samples, setSamples] = useState<SampleBill[]>([])
   const [applianceCatalog, setApplianceCatalog] = useState<ApplianceCatalogItem[]>([])
-  const [activeSampleId, setActiveSampleId] = useState<string>('delhi_200_cliff')
+  const [activeSampleId, setActiveSampleId] = useState<string>('')
   const [billPreviewB64, setBillPreviewB64] = useState<string | null>(null)
 
   // Household Appliaces (persisted to DynamoDB PROFILE, empty until user selects)
@@ -87,6 +91,7 @@ export default function App() {
   const [appliancesSaving, setAppliancesSaving] = useState<boolean>(false)
   const [appliancesError, setAppliancesError] = useState<string | null>(null)
   const [appliancesSavedBanner, setAppliancesSavedBanner] = useState<boolean>(false)
+  const [savedMeterProjectedUnits, setSavedMeterProjectedUnits] = useState<number | null>(null)
 
   // Household Inputs
   const [householdId, setHouseholdId] = useState<string>('')
@@ -96,7 +101,7 @@ export default function App() {
   const [sanctionedKw, setSanctionedKw] = useState<number>(3.0)
   const [lastClosingReading, setLastClosingReading] = useState<number>(14380)
   const [lastMonthUnits, setLastMonthUnits] = useState<number>(155)
-  const [currentReading, setCurrentReading] = useState<number | ''>(14502)
+  const [currentReading, setCurrentReading] = useState<number | ''>('')
   const [readingDate, setReadingDate] = useState<string>(() => new Date().toISOString().slice(0, 10))
   const [daysElapsed, setDaysElapsed] = useState<number>(14)
   const [billingCycleDays, setBillingCycleDays] = useState<number>(30)
@@ -157,6 +162,7 @@ export default function App() {
     setHouseholdId('')
     setSelectedAppliances([])
     setSavedAppliances([])
+    setSavedMeterProjectedUnits(null)
     setAppliancesError(null)
     setAppliancesSavedBanner(false)
     setUserHouseholds([])
@@ -243,6 +249,7 @@ export default function App() {
     if (!hhId) {
       setSelectedAppliances([])
       setSavedAppliances([])
+      setSavedMeterProjectedUnits(null)
       return
     }
     setAppliancesLoading(true)
@@ -257,6 +264,7 @@ export default function App() {
       const list = Array.isArray(data.appliances) ? data.appliances : []
       setSelectedAppliances(list)
       setSavedAppliances(list)
+      setSavedMeterProjectedUnits(data.appliance_profile?.meter_comparison?.meter_projected_kwh ?? null)
       setAppliancesSavedBanner(false)
       if (list.length > 0) {
         syncAppliancesToDiagnosticHints(list)
@@ -327,6 +335,9 @@ export default function App() {
       const savedList = Array.isArray(data.appliances) ? data.appliances : []
       setSelectedAppliances(savedList)
       setSavedAppliances(savedList)
+      if (data.appliance_profile?.meter_comparison?.meter_projected_kwh != null) {
+        setSavedMeterProjectedUnits(data.appliance_profile.meter_comparison.meter_projected_kwh)
+      }
       setAppliancesSavedBanner(true)
       syncAppliancesToDiagnosticHints(savedList)
       await refreshHouseholds()
@@ -352,8 +363,8 @@ export default function App() {
     }
   }
 
-  const fetchHistory = async (hhId: string, token?: string | null, append = false) => {
-    if (!hhId) return
+  const fetchHistory = async (hhId: string, token?: string | null, append = false): Promise<MeterHistoryItem[]> => {
+    if (!hhId) return []
     setHistoryLoading(true)
     setHistoryError(null)
     try {
@@ -373,14 +384,102 @@ export default function App() {
       const data: MeterHistoryResponse = await res.json()
       setHistoryItems((prev) => (append ? [...prev, ...data.items] : data.items))
       setHistoryNextToken(data.next_token)
+      return data.items
     } catch (err) {
       if (!append) {
         setHistoryItems([])
         setHistoryNextToken(null)
       }
       setHistoryError(err instanceof Error ? err.message : 'Could not load past readings.')
+      return []
     } finally {
       setHistoryLoading(false)
+    }
+  }
+
+  const fetchLatestHistoryItem = async (hhId: string): Promise<MeterHistoryItem | null> => {
+    if (!hhId) return null
+    try {
+      const res = await authFetch(
+        `${API_BASE}/api/households/${encodeURIComponent(hhId)}/history?limit=1&newest_first=true`
+      )
+      if (!res.ok) return null
+      const data: MeterHistoryResponse = await res.json()
+      return data.items[0] ?? null
+    } catch {
+      return null
+    }
+  }
+
+  const restoreHouseholdWorkspace = async (hhId: string, summary?: HouseholdSummary) => {
+    setActiveSampleId('')
+    setHouseholdId(hhId)
+    setSavedMeterProjectedUnits(null)
+    const [histItems, latest, ,] = await Promise.all([
+      fetchHistory(hhId),
+      fetchLatestHistoryItem(hhId),
+      fetchHouseholdAppliances(hhId),
+    ])
+
+    const resolvedLatest = latest ?? (histItems.length > 0 ? histItems[histItems.length - 1] : null)
+    const effTariff = resolvedLatest?.tariff_id || summary?.tariff_id || ''
+    const effMode = summary?.household_mode || householdMode
+    const effSanctioned = summary?.sanctioned_kw ?? sanctionedKw
+    const effLastMonth = summary?.last_month_units ?? lastMonthUnits
+    const effClose = resolvedLatest?.last_bill_closing_reading ?? summary?.last_bill_closing_reading
+    const effCycle = resolvedLatest?.billing_cycle_days ?? summary?.billing_cycle_days ?? 30
+
+    if (effTariff) setTariffId(effTariff)
+    if (summary?.household_mode) setHouseholdMode(summary.household_mode)
+    if (summary?.sanctioned_kw != null) setSanctionedKw(summary.sanctioned_kw)
+    if (summary?.last_month_units != null) setLastMonthUnits(summary.last_month_units)
+    if (effClose != null) setLastClosingReading(effClose)
+    setBillingCycleDays(effCycle)
+
+    if (resolvedLatest && effTariff) {
+      const effDays = resolvedLatest.days_elapsed ?? 14
+      const closeForAnalysis = effClose ?? lastClosingReading
+      setCurrentReading(resolvedLatest.meter_reading)
+      setDaysElapsed(effDays)
+      if (resolvedLatest.timestamp) {
+        setReadingDate(resolvedLatest.timestamp.slice(0, 10))
+      }
+      try {
+        const aData = await runAnalysis({
+          householdId: hhId,
+          tariffId: effTariff,
+          householdMode: effMode,
+          sanctionedKw: effSanctioned,
+          lastClosingReading: closeForAnalysis,
+          lastMonthUnits: effLastMonth,
+          currentReading: resolvedLatest.meter_reading,
+          daysElapsed: effDays,
+          billingCycleDays: effCycle,
+        })
+        const dData = await runDetective(aData, {
+          householdId: hhId,
+          tariffId: effTariff,
+          householdMode: effMode,
+          sanctionedKw: effSanctioned,
+          daysElapsed: effDays,
+          billingCycleDays: effCycle,
+          hasMeasuredReading: true,
+        })
+        if (dData) {
+          setChatHistory((prev) =>
+            prev.length > 0
+              ? prev
+              : [{ id: `init_${Date.now()}`, role: 'assistant', text: dData.answer || dData.coach_summary, isEstimate: true }]
+          )
+        }
+      } catch {
+        // Leave restored form values intact even if analysis/detective refresh fails transiently
+      }
+    } else {
+      setCurrentReading('')
+      setAnalysis(null)
+      setDetective(null)
+      setChatHistory([])
     }
   }
 
@@ -409,12 +508,11 @@ export default function App() {
 
   const loadBootData = async (): Promise<AuthConfigResponse | null> => {
     try {
-      const [hRes, aRes, tRes, sRes, cRes] = await Promise.all([
+      const [hRes, aRes, tRes, sRes] = await Promise.all([
         fetch(`${API_BASE}/api/health`),
         fetch(`${API_BASE}/api/auth/config`),
         fetch(`${API_BASE}/api/tariffs`),
         fetch(`${API_BASE}/api/sample-bills`),
-        fetch(`${API_BASE}/api/appliances/catalog`),
       ])
       if (hRes.ok) {
         const h = await hRes.json()
@@ -432,10 +530,6 @@ export default function App() {
       if (sRes.ok) {
         const s = await sRes.json()
         setSamples(s.samples || [])
-      }
-      if (cRes.ok) {
-        const c = await cRes.json()
-        setApplianceCatalog(c.catalog || [])
       }
       if (resolvedAuth) {
         setErrorMsg(null)
@@ -478,7 +572,19 @@ export default function App() {
   useEffect(() => {
     if (!session) return
     const loadAuthedWorkspace = async () => {
-      const households = await refreshHouseholds()
+      const [households] = await Promise.all([
+        refreshHouseholds(),
+        applianceCatalog.length === 0
+          ? authFetch(`${API_BASE}/api/appliances/catalog`)
+              .then(async (res) => {
+                if (res.ok) {
+                  const c = await res.json()
+                  setApplianceCatalog(c.catalog || [])
+                }
+              })
+              .catch(() => undefined)
+          : Promise.resolve(),
+      ])
       if (isAdmin) await refreshLogs()
       if (!householdId) {
         let preferredId = ''
@@ -489,14 +595,7 @@ export default function App() {
         }
         const matched = households.find((h) => h.household_id === preferredId) || households[0]
         if (matched) {
-          setActiveSampleId('')
-          setHouseholdId(matched.household_id)
-          if (matched.tariff_id) setTariffId(matched.tariff_id)
-          if (matched.household_mode) setHouseholdMode(matched.household_mode)
-          await Promise.all([
-            fetchHistory(matched.household_id),
-            fetchHouseholdAppliances(matched.household_id),
-          ])
+          await restoreHouseholdWorkspace(matched.household_id, matched)
         } else {
           await handleLoadSample('delhi_200_cliff')
         }
@@ -598,6 +697,7 @@ export default function App() {
       setPersistenceWarning(null)
     }
     setAnalysis(data)
+    setSavedMeterProjectedUnits(data.projection.projected_bill.units)
     await refreshLogs()
     return data
   }
@@ -621,6 +721,7 @@ export default function App() {
       roommates: Array<{ name: string; heater_hours: number; heater_watts: number }>
       connectionPhase: number
       facPerUnitInput: string
+      hasMeasuredReading: boolean
     }>
   ) => {
     const dElapsed = qaOverrides?.daysElapsed ?? daysElapsed
@@ -632,7 +733,7 @@ export default function App() {
       throw new Error('Please choose your electricity provider first.')
     }
     const trimmedQ = (qaOverrides?.question ?? '').trim()
-    const hasReading = Boolean(currentAnalysis && currentReading !== '')
+    const hasReading = qaOverrides?.hasMeasuredReading ?? Boolean(currentAnalysis)
     const controller = new AbortController()
     const timeoutId = window.setTimeout(() => controller.abort(), 25000)
 
@@ -887,6 +988,7 @@ export default function App() {
       // Never invent a meter reading after upload
       setCurrentReading('')
       setAnalysis(null)
+      setSavedMeterProjectedUnits(null)
       setDetective(null)
       setChatHistory([])
       setPersistenceWarning(null)
@@ -1064,6 +1166,7 @@ export default function App() {
     setHouseholdId('')
     setSelectedAppliances([])
     setSavedAppliances([])
+    setSavedMeterProjectedUnits(null)
     setAppliancesError(null)
     setAppliancesSavedBanner(false)
     setActiveDocId(null)
@@ -1400,12 +1503,14 @@ export default function App() {
                 </div>
 
                 {hasCalculatedEstimate && analysis && proj ? (
-                  <UsageChart
-                    projection={proj}
-                    unitsUsedSoFar={analysis.units_used_so_far}
-                    isOverLimit={isOverLimit}
-                    showSavingsLine={potentialSavingsInr > 0}
-                  />
+                  <Suspense fallback={<div className="h-[280px] rounded-2xl bg-slate-50 animate-pulse" />}>
+                    <UsageChart
+                      projection={proj}
+                      unitsUsedSoFar={analysis.units_used_so_far}
+                      isOverLimit={isOverLimit}
+                      showSavingsLine={potentialSavingsInr > 0}
+                    />
+                  </Suspense>
                 ) : (
                   <div className="rounded-2xl bg-[#f8faf8] border border-slate-200/70 p-8 text-center space-y-3">
                     <p className="text-sm font-medium text-slate-700">
@@ -1467,6 +1572,13 @@ export default function App() {
             </div>
           )}
 
+          <Suspense
+            fallback={
+              <div className="rounded-3xl bg-white border border-slate-200/80 p-8 text-center text-sm text-slate-500">
+                Loading section...
+              </div>
+            }
+          >
           {activeTab === 'usage' && (
             <UsageView
               analysis={analysis}
@@ -1515,6 +1627,7 @@ export default function App() {
               applianceCatalog={applianceCatalog}
               selectedAppliances={selectedAppliances}
               savedAppliances={savedAppliances}
+              savedMeterProjectedUnits={savedMeterProjectedUnits}
               isDemoSample={Boolean(activeSampleId)}
               appliancesLoading={appliancesLoading}
               appliancesSaving={appliancesSaving}
@@ -1634,11 +1747,15 @@ export default function App() {
                   }
                 }
                 if (nextId) {
-                  void fetchHistory(nextId)
-                  void fetchHouseholdAppliances(nextId)
+                  const matchedSummary = userHouseholds.find((h) => h.household_id === nextId)
+                  void restoreHouseholdWorkspace(nextId, matchedSummary)
                 } else {
                   setSelectedAppliances([])
                   setSavedAppliances([])
+                  setSavedMeterProjectedUnits(null)
+                  setCurrentReading('')
+                  setAnalysis(null)
+                  setDetective(null)
                 }
               }}
               samples={samples}
@@ -1682,6 +1799,7 @@ export default function App() {
               detective={detective}
             />
           )}
+          </Suspense>
         </div>
       </main>
 

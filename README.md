@@ -16,6 +16,38 @@ Built for **Winter Hacks (Event 03 · Bharat Builds Tour — WeMakeDevs × AWS B
 
 ---
 
+## Dashboard Preview
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Home Overview &amp; Usage Forecast</strong><br/>
+      <img src="docs/screenshots/home_dashboard.png" alt="BijliGuard Home Dashboard showing estimated bill, units used, and usage projection chart" />
+    </td>
+    <td width="50%">
+      <strong>Save Electricity &amp; Ask BijliGuard</strong><br/>
+      <img src="docs/screenshots/save_electricity_ai.png" alt="BijliGuard What-If sliders and grounded Ask BijliGuard assistant" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Bill Upload &amp; Breakdown</strong><br/>
+      <img src="docs/screenshots/bills_upload.png" alt="BijliGuard My Bills upload card and previous bill summary" />
+    </td>
+    <td width="50%">
+      <strong>Flatmate Fair-Split</strong><br/>
+      <img src="docs/screenshots/flatmate_split.png" alt="BijliGuard Shared Flatmate Fair-Split table" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <strong>Mobile Responsive View — My Appliances &amp; Consumption Ranking</strong><br/>
+  <img src="docs/screenshots/mobile_appliances.png" alt="BijliGuard Mobile My Appliances and Recharts bar chart" width="320" />
+</p>
+
+---
+
 ## AWS Architecture
 
 ```text
@@ -108,11 +140,11 @@ Open **http://localhost:5173** in your browser (`vite.config.ts` proxies `/api/*
 
 #### 4. Try It Right Away
 * Sign in or create a local-dev account (when launched with [`start.ps1`](start.ps1), opt-in local development authentication is automatically enabled; for manual `uvicorn` startup set `$env:LOCAL_AUTH_ENABLED="true"` and `$env:LOCAL_AUTH_SECRET` to a random 32+ character string — disabled unconditionally in live AWS mode where Amazon Cognito handles auth).
-* Click any built-in **Sample Bill** preset (Delhi BSES 200-unit cliff, Noida Shared Flat, or PG Sub-Meter), or upload a sample bill from [`demo_bills/`](demo_bills/) (then enter a current 5-digit meter reading and days elapsed).
+* Click any built-in **Sample Bill** preset (Delhi BSES 200-unit cliff, Noida Shared Flat, or PG Sub-Meter), or upload a ready-to-test sample bill from [`demo_bills/`](demo_bills/) — including [`delhi_bses_nov_2026.txt`](demo_bills/delhi_bses_nov_2026.txt) / `.png`, [`punjab_pspcl_nov_2026.txt`](demo_bills/punjab_pspcl_nov_2026.txt), and [`maha_msedcl_nov_2026.txt`](demo_bills/maha_msedcl_nov_2026.txt) — then enter your current 5-digit meter reading and days elapsed.
 * Navigate across the 5-tab consumer dashboard (**Home**, **My Usage**, **Save Electricity**, **My Bills**, **Settings**).
-* In **My Usage**, select only the appliances you own in **My Appliances**, customize wattage/quantity/hours/days, save them to DynamoDB (`Save Appliances`), and inspect the **Estimated Appliance Consumption** Recharts breakdown alongside your meter chart and saved reading history.
+* In **My Usage**, select only the appliances you own in **My Appliances**, customize wattage/quantity/hours/days, save them to DynamoDB (`Save Appliances`), and inspect the **Estimated Appliance Consumption** Recharts breakdown alongside your meter chart and saved reading history (persisted across page reloads).
 * Ask questions in **Ask BijliGuard** (`Save Electricity` tab — runs in verified Deterministic Fallback mode locally unless `BEDROCK_MODEL_ID` + AWS Bedrock access are configured).
-* Adjust **What-If** heater/geyser sliders, test **Shared Flatmate Fair-Split**, inspect **Saved Meter Reading History**, generate short-lived bill download links, or trigger a simulated **SNS Slab Alert**.
+* Adjust **What-If** heater/geyser sliders, test **Shared Flatmate Fair-Split** (with 1-click **Copy WhatsApp summary**), inspect **Saved Meter Reading History**, generate short-lived bill download links, or trigger a simulated **SNS Slab Alert**.
 
 #### 5. Run All Tests & Checks
 ```powershell
@@ -282,8 +314,8 @@ Replace `<API_URL>` with the `ApiUrl` output from `sam deploy` (without trailing
   * [`template.yaml`](template.yaml) provisions an **Amazon Cognito User Pool** (`BijliGuardUserPool`), public SPA **UserPoolClient** (`BijliGuardUserPoolClient`), and an `admins` **UserPoolGroup** (`BijliGuardAdminsGroup`), enforced at API Gateway via `CognitoAuthorizer` (with `aws.cognito.signin.user.admin` scope).
   * FastAPI performs defense-in-depth JWT verification in [`backend/auth.py`](backend/auth.py) (`RS256` signature via Cognito JWKS, `exp`, `iss`, `client_id` / `aud`, `token_use`), unconditionally disabling local dev auth in live AWS / Lambda environments.
 * **Protected Endpoint Matrix:**
-  * **Public (`Authorizer: NONE`):** `GET /api/health` (sanitized; no logs/ARNs), `GET /api/auth/config`, `GET /api/tariffs`, `GET /api/sample-bills`, `GET /api/appliances/catalog`, `GET /api/bill-calc`, plus local-dev-only `/api/auth/{register,login,refresh}` (`403` in live mode).
-  * **Authenticated Owner / Member Required (`401` missing/invalid JWT, uniform `403` non-owner/non-existent ID):** `GET/POST /api/households`, `POST /api/households/{id}/members` (owner-only), `GET/PUT /api/households/{id}/appliances`, `GET /api/households/{id}/bills`, `GET /api/households/{id}/bills/{doc_id}/url` (300s presigned S3 GET URL), `GET /api/households/{id}/history`, `POST /api/sample-bills/{id}/load`, `POST /api/upload-bill`, `POST /api/analyze`, `POST /api/detective`, `POST /api/alerts/trigger` (also blocks subscribing another user's email for non-admins).
+  * **Public (`Authorizer: NONE`):** `GET /api/health` (sanitized; no logs/ARNs), `GET /api/auth/config`, `GET /api/tariffs`, `GET /api/sample-bills`, `GET /api/bill-calc`, plus local-dev-only `/api/auth/{register,login,refresh}` (`403` in live mode).
+  * **Authenticated Owner / Member Required (`401` missing/invalid JWT, uniform `403` non-owner/non-existent ID):** `GET/POST /api/households`, `GET /api/appliances/catalog`, `POST /api/households/{id}/members` (owner-only), `GET/PUT /api/households/{id}/appliances`, `GET /api/households/{id}/bills`, `GET /api/households/{id}/bills/{doc_id}/url` (300s presigned S3 GET URL), `GET /api/households/{id}/history`, `POST /api/sample-bills/{id}/load`, `POST /api/upload-bill`, `POST /api/analyze`, `POST /api/detective`, `POST /api/alerts/trigger` (also blocks subscribing another user's email for non-admins).
   * **Admin Role / Cognito `admins` Group Only (`403` for normal users):** `GET /api/aws-logs`.
 * **S3, Upload & Agent Safeguards:**
   * S3 `BillsBucket` enforces `PublicAccessBlockConfiguration` and SSE-S3 `AES256` encryption; objects are stored privately under `households/<hh_id>/bills/<uuid>_<sanitized_name>` and never exposed via permanent public URLs.
@@ -298,13 +330,15 @@ Replace `<API_URL>` with the `ApiUrl` output from `sam deploy` (without trailing
 Aws/
 ├── template.yaml              # AWS SAM Infrastructure-as-Code template
 ├── samconfig.toml             # Non-secret SAM CLI build/deploy defaults
+├── amplify.yml                # AWS Amplify monorepo frontend build config
 ├── .env.example               # Safe placeholder environment variables
 ├── DEPENDENCIES.md            # Complete manifest of all installed Python & npm packages
 ├── AI_EVALUATION_REPORT.md    # Batch 4D mocked Strands AI quality & safety evaluation summary
+├── docs/screenshots/          # Verified desktop & mobile dashboard UI screenshots
 ├── setup.ps1                  # One-command Windows dependency installer
 ├── setup.sh                   # One-command macOS/Linux dependency installer
 ├── start.ps1                  # Portable Windows launcher (starts backend + frontend)
-├── demo_bills/                # Ready-to-upload sample bill images & text files
+├── demo_bills/                # Ready-to-upload sample bills (Delhi BSES, Punjab PSPCL, Maharashtra MSEDCL)
 ├── backend/
 │   ├── app.py                 # FastAPI API, upload guards, CORS, appliances & /api/detective Q&A
 │   ├── auth.py                # Cognito RS256 JWKS verification & opt-in local dev JWTs

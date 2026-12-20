@@ -1,4 +1,5 @@
-import { Plus, Trash2, Users } from 'lucide-react'
+import { useState } from 'react'
+import { Check, Copy, Plus, Trash2, Users } from 'lucide-react'
 import type { DetectiveResponse } from '../types'
 
 interface RoommateInput {
@@ -26,6 +27,47 @@ export function FlatmateSplitCard({
   loading,
   onRecalculateSplit,
 }: FlatmateSplitCardProps) {
+  const [copiedSplit, setCopiedSplit] = useState(false)
+
+  const handleCopyWhatsApp = async () => {
+    if (!flatmateSplit) return
+    const total = Math.round(flatmateSplit.total_projected_bill_inr)
+    const lines = [
+      `⚡ *BijliGuard Fair Electricity Split* (Total est.: ₹${total.toLocaleString('en-IN')})`,
+      '',
+      ...flatmateSplit.members.map((m) => {
+        const heaterNote = m.heater_hours > 0 ? `${m.heater_hours}h/day ${m.heater_watts ?? 0}W heater` : 'No heater'
+        const diff =
+          m.difference_inr > 0
+            ? `+₹${Math.round(m.difference_inr)} vs equal`
+            : `saves ₹${Math.round(Math.abs(m.difference_inr))}`
+        return `• *${m.name}*: ₹${Math.round(m.fair_total_inr)} (${heaterNote}, ${diff})`
+      }),
+    ]
+    if (flatmateSplit.allocation_method) {
+      lines.push('', `_${flatmateSplit.allocation_method}_`)
+    }
+    const text = lines.join('\n')
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const el = document.createElement('textarea')
+        el.value = text
+        el.setAttribute('readonly', '')
+        el.style.position = 'absolute'
+        el.style.left = '-9999px'
+        document.body.appendChild(el)
+        el.select()
+        document.execCommand('copy')
+        document.body.removeChild(el)
+      }
+      setCopiedSplit(true)
+      window.setTimeout(() => setCopiedSplit(false), 2500)
+    } catch {
+      // Clipboard blocked in restricted context
+    }
+  }
   const handleAddFlatmate = () => {
     const nextNum = roommates.length + 1
     onChangeRoommates([...roommates, { name: `Flatmate ${nextNum}`, heater_hours: 1, heater_watts: 1500 }])
@@ -159,14 +201,26 @@ export function FlatmateSplitCard({
             ))}
           </div>
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void onRecalculateSplit()}
-            className="px-5 py-2.5 rounded-xl bg-green-700 hover:bg-green-800 text-white text-xs font-semibold cursor-pointer transition disabled:opacity-50"
-          >
-            {loading ? 'Calculating...' : 'Calculate fair split'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void onRecalculateSplit()}
+              className="px-5 py-2.5 rounded-xl bg-green-700 hover:bg-green-800 text-white text-xs font-semibold cursor-pointer transition disabled:opacity-50"
+            >
+              {loading ? 'Calculating...' : 'Calculate fair split'}
+            </button>
+            {flatmateSplit && (
+              <button
+                type="button"
+                onClick={() => void handleCopyWhatsApp()}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-green-50 hover:bg-green-100 text-green-800 border border-green-200 text-xs font-semibold cursor-pointer transition"
+              >
+                {copiedSplit ? <Check className="h-3.5 w-3.5 text-green-700" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedSplit ? 'Copied for WhatsApp!' : 'Copy WhatsApp summary'}</span>
+              </button>
+            )}
+          </div>
 
           {flatmateSplit ? (
             <div className="space-y-3 pt-2 border-t border-slate-100">

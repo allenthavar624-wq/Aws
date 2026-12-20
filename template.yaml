@@ -119,6 +119,8 @@ Resources:
     Type: AWS::Serverless::Api
     Properties:
       StageName: prod
+      BinaryMediaTypes:
+        - "multipart~1form-data"
       Cors:
         AllowMethods: "'GET,POST,PUT,OPTIONS'"
         AllowHeaders: "'Content-Type,Authorization'"
@@ -173,7 +175,9 @@ Resources:
                 - bedrock:InvokeModel
                 - bedrock:InvokeModelWithResponseStream
               Resource:
-                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*'
+                # Foundation model region uses * because APAC inference profiles (e.g. apac.amazon.nova-lite-v1:0)
+                # route calls from ap-south-1 across peer APAC regions.
+                - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/*'
                 - !Sub 'arn:${AWS::Partition}:bedrock:*:*:inference-profile/*'
             - Effect: Allow
               Action:

@@ -563,6 +563,10 @@ class AWSContext:
                     prof = _from_dynamo_value(p_item.get("profile") or {})
                     summary["tariff_id"] = prof.get("tariff_id")
                     summary["household_mode"] = prof.get("household_mode")
+                    summary["sanctioned_kw"] = prof.get("sanctioned_kw")
+                    summary["last_bill_closing_reading"] = prof.get("last_bill_closing_reading")
+                    summary["last_month_units"] = prof.get("last_month_units")
+                    summary["billing_cycle_days"] = prof.get("billing_cycle_days")
                     summary["latest_reading"] = prof.get("latest_reading")
                     summary["projected_bill_inr"] = prof.get("projected_bill_inr")
             except (ClientError, BotoCoreError):

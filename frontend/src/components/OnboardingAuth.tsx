@@ -79,6 +79,7 @@ export function OnboardingAuth({
   const activeSlide = INTRO_SCREENS[introIndex]
   const SlideIcon = activeSlide.icon
   const isUnconfigured = authConfig?.provider === 'unconfigured'
+  const isCognito = authConfig?.provider === 'cognito'
 
   return (
     <div className="min-h-screen bg-[#f6f8f6] flex flex-col justify-center px-4 py-8 sm:px-6 lg:px-8">
@@ -302,13 +303,23 @@ export function OnboardingAuth({
                   <input
                     type="password"
                     required
-                    minLength={8}
+                    minLength={authTab === 'register' && isCognito ? 10 : 8}
                     autoComplete={authTab === 'register' ? 'new-password' : 'current-password'}
                     value={authPassword}
                     onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder="At least 8 characters"
+                    placeholder={
+                      authTab === 'register' && isCognito
+                        ? '10+ chars with upper, lower, number & symbol'
+                        : 'At least 8 characters'
+                    }
                     className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-green-600/30 focus:border-green-700"
                   />
+                  {authTab === 'register' && isCognito && (
+                    <p className="mt-1.5 text-[11px] text-slate-500 leading-relaxed">
+                      Cognito requires at least 10 characters including uppercase, lowercase, a number, and a symbol
+                      (e.g., ! @ # $).
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div>
