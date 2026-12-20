@@ -277,6 +277,26 @@ def test_4_cognito_rs256_verification_checks_issuer_audience_and_refresh_flow(
     )
     assert client.get("/api/households", headers={"Authorization": f"Bearer {wrong_iss}"}).status_code == 401
 
+    # When Cognito is configured locally alongside LOCAL_AUTH_ENABLED=true, local auth must NOT act as fallback
+    assert auth_module.is_local_auth_enabled() is False
+    assert client.post("/api/auth/login", json={"email": "x@y.com", "password": "Password#123"}).status_code == 403
+    forged_hs_while_cognito = jwt.encode(
+        {
+            "sub": "local_bypass",
+            "iss": auth_module.LOCAL_TOKEN_ISSUER,
+            "aud": auth_module.LOCAL_TOKEN_AUDIENCE,
+            "token_use": "access",
+            "exp": int(time.time()) + 600,
+        },
+        key="batch4c_test_local_secret_minimum_32chars",
+        algorithm="HS256",
+    )
+    assert client.get("/api/households", headers={"Authorization": f"Bearer {forged_hs_while_cognito}"}).status_code == 401
+
+    # Clear Cognito configuration to verify isolated local_dev refresh rotation & logout revocation
+    monkeypatch.delenv("COGNITO_USER_POOL_ID", raising=False)
+    monkeypatch.delenv("COGNITO_CLIENT_ID", raising=False)
+
     # Local token refresh rotation & logout revocation
     headers_loc, tokens = _register_and_headers(client, "rotator@example.com")
     ref_resp = client.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
@@ -699,3 +719,107 @@ def test_template_yaml_configures_cognito_authorizer_and_private_s3():
     # Local dev auth defaults strictly to disabled in SAM template globals
     globals_env = tpl["Globals"]["Function"]["Environment"]["Variables"]
     assert globals_env["LOCAL_AUTH_ENABLED"] == "false"
+
+
+def test_18_two_user_bidirectional_isolation(isolated_local_client):
+    """Create separate households for User A and User B and verify strict isolation in both directions."""
+    client, _ = isolated_local_client
+    headers_a, user_a = _register_and_headers(client, "alice_bi@example.com", username="Alice")
+    headers_b, user_b = _register_and_headers(client, "bob_bi@example.com", username="Bob")
+
+    # User A owns Noida shared flat household + reading + bill doc
+    load_a = client.post("/api/sample-bills/noida_shared_flat/load", headers=headers_a)
+    assert load_a.status_code == 200
+    hh_a = load_a.json()["household_id"]
+    doc_a = load_a.json()["doc_id"]
+    an_a = client.post(
+        "/api/analyze",
+        headers=headers_a,
+        json={
+            "household_id": hh_a,
+            "tariff_id": "UP_UPPCL",
+            "household_mode": "SHARED_FLAT",
+            "sanctioned_kw": 5.0,
+            "last_bill_closing_reading": 21100,
+            "current_meter_reading": 21450,
+            "days_elapsed": 14,
+            "last_month_units": 420,
+            "billing_cycle_days": 30,
+        },
+    )
+    assert an_a.status_code == 200
+
+    # User B owns a completely separate Maharashtra MSEDCL household + reading + bill doc
+    up_b = client.post(
+        "/api/upload-bill",
+        headers=headers_b,
+        files={"file": ("bob_msedcl.txt", b"MSEDCL MAHAVITARAN\nPrevious Reading: 10000\nClosing Reading: 10150\nUnits Consumed: 150", "text/plain")},
+    )
+    assert up_b.status_code == 200
+    hh_b = up_b.json()["household_id"]
+    doc_b = up_b.json()["doc_id"]
+    assert hh_b != hh_a
+    an_b = client.post(
+        "/api/analyze",
+        headers=headers_b,
+        json={
+            "household_id": hh_b,
+            "tariff_id": "MAHA_MSEDCL",
+            "sanctioned_kw": 2.0,
+            "connection_phase": 1,
+            "last_bill_closing_reading": 10150,
+            "current_meter_reading": 10280,
+            "days_elapsed": 15,
+            "last_month_units": 150,
+            "billing_cycle_days": 30,
+        },
+    )
+    assert an_b.status_code == 200
+
+    # Each user sees ONLY their own household in /api/households
+    list_a_ids = [h["household_id"] for h in client.get("/api/households", headers=headers_a).json()["households"]]
+    list_b_ids = [h["household_id"] for h in client.get("/api/households", headers=headers_b).json()["households"]]
+    assert list_a_ids == [hh_a]
+    assert list_b_ids == [hh_b]
+
+    # Direction 1: User A attempting to access or mutate User B's household (hh_b)
+    for resp in (
+        client.get(f"/api/households/{hh_b}/history", headers=headers_a),
+        client.get(f"/api/households/{hh_b}/bills", headers=headers_a),
+        client.get(f"/api/households/{hh_b}/bills/{doc_b}/url", headers=headers_a),
+        client.post(f"/api/households/{hh_b}/members", headers=headers_a, json={"member_sub": user_a["user"]["sub"]}),
+        client.post("/api/upload-bill", headers=headers_a, data={"household_id": hh_b}, files={"file": ("x.txt", b"DELHI BSES", "text/plain")}),
+        client.post("/api/analyze", headers=headers_a, json={"household_id": hh_b, "tariff_id": "MAHA_MSEDCL", "last_bill_closing_reading": 10150, "current_meter_reading": 10999, "days_elapsed": 20, "last_month_units": 150}),
+        client.post("/api/detective", headers=headers_a, json={"household_id": hh_b, "has_measured_reading": False, "tariff_id": "MAHA_MSEDCL", "question": "What did Bob use?"}),
+        client.post("/api/alerts/trigger", headers=headers_a, json={"household_id": hh_b, "tariff_name": "MSEDCL", "projected_units": 260, "cliff_limit_units": 100, "projected_bill_inr": 2000, "potential_savings_inr": 200}),
+    ):
+        assert resp.status_code == 403
+        assert "10280" not in resp.text
+
+    # Verify User B's data remained untouched
+    hist_b = client.get(f"/api/households/{hh_b}/history", headers=headers_b).json()
+    assert hist_b["count"] == 1
+    assert hist_b["items"][0]["meter_reading"] == 10280
+
+    # Direction 2: User B attempting to access or mutate User A's household (hh_a)
+    for resp in (
+        client.get(f"/api/households/{hh_a}/history", headers=headers_b),
+        client.get(f"/api/households/{hh_a}/bills", headers=headers_b),
+        client.get(f"/api/households/{hh_a}/bills/{doc_a}/url", headers=headers_b),
+        client.post(f"/api/households/{hh_a}/members", headers=headers_b, json={"member_sub": user_b["user"]["sub"]}),
+        client.post("/api/upload-bill", headers=headers_b, data={"household_id": hh_a}, files={"file": ("x.txt", b"UPPCL", "text/plain")}),
+        client.post("/api/analyze", headers=headers_b, json={"household_id": hh_a, "tariff_id": "UP_UPPCL", "last_bill_closing_reading": 21100, "current_meter_reading": 21999, "days_elapsed": 20, "last_month_units": 420}),
+        client.post("/api/detective", headers=headers_b, json={"household_id": hh_a, "has_measured_reading": False, "household_mode": "SHARED_FLAT", "tariff_id": "UP_UPPCL", "question": "What are Alice's flatmate shares?"}),
+        client.post("/api/alerts/trigger", headers=headers_b, json={"household_id": hh_a, "tariff_name": "UPPCL", "projected_units": 500, "cliff_limit_units": 300, "projected_bill_inr": 4000, "potential_savings_inr": 500}),
+    ):
+        assert resp.status_code == 403
+        assert "21450" not in resp.text
+
+    # Verify User A's data remained untouched
+    hist_a = client.get(f"/api/households/{hh_a}/history", headers=headers_a).json()
+    assert hist_a["count"] == 1
+    assert hist_a["items"][0]["meter_reading"] == 21450
+
+    # Also verify /api/bill-calc rejects invalid tariff cleanly with 422 instead of 500
+    assert client.get("/api/bill-calc", params={"units": 100, "tariff_id": "FAKE_DISCOM"}).status_code == 422
+    assert client.get("/api/bill-calc", params={"units": -10, "tariff_id": "DELHI_BSES"}).status_code == 422

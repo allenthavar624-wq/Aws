@@ -1,3 +1,66 @@
+export interface ApplianceCatalogItem {
+  appliance_id: string;
+  name: string;
+  icon: string;
+  default_wattage: number;
+  default_quantity: number;
+  default_daily_hours: number;
+  default_days_per_month: number;
+  category: string;
+  variable_duty_cycle: boolean;
+  description: string;
+}
+
+export interface HouseholdApplianceConfig {
+  appliance_id: string;
+  name: string;
+  wattage: number;
+  quantity: number;
+  daily_hours: number;
+  days_per_month: number;
+  updated_at?: string | null;
+}
+
+export interface ComputedApplianceRow extends HouseholdApplianceConfig {
+  icon: string;
+  category: string;
+  variable_duty_cycle: boolean;
+  effective_days: number;
+  daily_kwh: number;
+  estimated_kwh: number;
+  share_pct: number;
+}
+
+export interface ApplianceMeterComparison {
+  meter_projected_kwh: number;
+  appliance_estimated_kwh: number;
+  difference_kwh: number;
+  status: 'estimates_exceed_meter' | 'potentially_unexplained' | 'aligned';
+  explanation: string;
+}
+
+export interface ApplianceProfileSummary {
+  configured_count: number;
+  billing_cycle_days: number;
+  total_daily_kwh: number;
+  total_estimated_kwh: number;
+  highest_consumer: {
+    appliance_id: string;
+    name: string;
+    estimated_kwh: number;
+    share_pct: number;
+  } | null;
+  appliances: ComputedApplianceRow[];
+  meter_comparison: ApplianceMeterComparison | null;
+}
+
+export interface HouseholdAppliancesResponse {
+  household_id: string;
+  billing_cycle_days: number;
+  appliances: HouseholdApplianceConfig[];
+  appliance_profile: ApplianceProfileSummary;
+}
+
 export interface TariffConfig {
   id: string;
   name: string;
@@ -76,6 +139,7 @@ export interface AnalyzeResponse {
   persistence_status?: 'saved' | 'deduplicated' | 'error';
   persistence_warning?: string | null;
   history_record_key?: string | null;
+  appliance_profile?: ApplianceProfileSummary | null;
   weather: {
     source: string;
     city: string;
@@ -152,6 +216,7 @@ export interface DetectiveResponse {
     potential_rupee_saving: number;
   } | null;
   coach_summary: string;
+  appliance_profile?: ApplianceProfileSummary | null;
   flatmate_split: {
     total_projected_bill_inr: number;
     shared_units_kwh?: number;

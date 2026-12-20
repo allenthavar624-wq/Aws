@@ -41,7 +41,7 @@ chmod +x setup.sh
 
 | Package | Version Constraint (`requirements-dev.txt` / `requirements.txt`) | Installed Locally (`.venv`) | Role in BijliGuard |
 |---|---|---|---|
-| `fastapi` | `>=0.115.0,<1.0.0` | `0.168.3` | REST API (`/api/health`, `/api/upload-bill`, `/api/analyze`, `/api/detective`, `/api/households/{id}/history`, `/api/alerts/trigger`) |
+| `fastapi` | `>=0.115.0,<1.0.0` | `0.168.3` | REST API (`/api/health`, `/api/upload-bill`, `/api/analyze`, `/api/detective`, `/api/households/{id}/appliances`, `/api/households/{id}/history`, `/api/alerts/trigger`) |
 | `uvicorn` | `>=0.32.0,<1.0.0` | `0.58.0` | Local ASGI web server |
 | `boto3` | `>=1.35.0,<2.0.0` | `1.45.3` | AWS SDK for S3, DynamoDB, SNS, EventBridge, Textract |
 | `moto[s3,dynamodb,sns,events]` | `>=5.0.0,<6.0.0` | `5.2.7` | Local AWS emulation so project runs with zero AWS credentials |
@@ -50,7 +50,7 @@ chmod +x setup.sh
 | `python-multipart` | `>=0.0.12,<1.0.0` | `0.0.36` | Multipart form handling for electricity bill file uploads |
 | `pydantic` | `>=2.9.0,<3.0.0` | `2.14.4` | Request schema & validator enforcement |
 | `pillow` | `>=11.0.0,<14.0.0` | `13.0.0` | Generates demo electricity bill `.png` images |
-| `pytest` | `>=8.0.0,<10.0.0` | `9.2.0` | Unit, regression & security test suite (`91` tests across Batches 2A–4C) |
+| `pytest` | `>=8.0.0,<10.0.0` | `9.2.0` | Unit, regression & security test suite (`143` tests across Batches 2A–5A.1) |
 | `PyYAML` | `>=6.0,<7.0` | `6.0.5` | Static validation of `template.yaml` in deployment readiness tests |
 | `PyJWT` | `>=2.9.0,<3.0.0` | `2.15.1` | Cognito RS256 JWKS JWT verification & opt-in local-dev HS256 JWT tokens |
 | `cryptography` | `>=43.0.0,<52.0.0` | `51.0.1` | RSA public-key / JWK signature verification backing `PyJWT` |
@@ -70,7 +70,7 @@ All frontend packages are defined in [`frontend/package.json`](frontend/package.
 |---|---|---|
 | `react` | `^19.3.1` | UI component library |
 | `react-dom` | `^19.3.1` | React DOM renderer |
-| `recharts` | `^3.11.3` | Actual vs Predicted cumulative kWh and What-If curve chart |
+| `recharts` | `^3.11.3` | Actual vs Predicted cumulative kWh curve & Estimated Appliance Consumption charts |
 | `lucide-react` | `^1.94.0` | Dashboard icons |
 
 ### Build & TypeScript Tooling (`devDependencies`)

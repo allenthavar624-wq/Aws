@@ -773,6 +773,60 @@ class AWSContext:
             return _from_dynamo_value(item["profile"])
         return json.loads(item["payload_json"])
 
+    def get_household_appliances(self, household_id: str, actor_sub: str) -> dict[str, Any]:
+        """Return authorized household's saved appliance list and cycle context (empty list if unconfigured)."""
+        profile = self.require_household_access(household_id, actor_sub)
+        raw_apps = profile.get("appliances")
+        appliances = list(raw_apps) if isinstance(raw_apps, list) else []
+        cycle_days = int(profile.get("billing_cycle_days") or 30)
+        latest_analysis = profile.get("latest_analysis") if isinstance(profile.get("latest_analysis"), dict) else None
+        meter_proj = (
+            float(latest_analysis["projected_units"])
+            if latest_analysis and latest_analysis.get("projected_units") is not None
+            else None
+        )
+        return {
+            "household_id": _normalize_raw_household_id(household_id),
+            "billing_cycle_days": max(1, min(65, cycle_days)),
+            "appliances": appliances,
+            "meter_projected_units": meter_proj,
+        }
+
+    def save_household_appliances(
+        self,
+        household_id: str,
+        actor_sub: str,
+        appliances: list[dict[str, Any]],
+        billing_cycle_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist validated appliances on household PROFILE cleanly without overwriting unrelated profile fields."""
+        profile = self.require_household_access(household_id, actor_sub)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        stamped: list[dict[str, Any]] = []
+        for entry in appliances:
+            item = dict(entry)
+            item["updated_at"] = now_iso
+            stamped.append(item)
+
+        payload_update: dict[str, Any] = {"appliances": stamped}
+        resolved_cycle = int(billing_cycle_days) if billing_cycle_days is not None else int(profile.get("billing_cycle_days") or 30)
+        if billing_cycle_days is not None:
+            payload_update["billing_cycle_days"] = max(1, min(65, resolved_cycle))
+
+        self.save_household(household_id, payload_update, expected_owner_sub=actor_sub)
+        latest_analysis = profile.get("latest_analysis") if isinstance(profile.get("latest_analysis"), dict) else None
+        meter_proj = (
+            float(latest_analysis["projected_units"])
+            if latest_analysis and latest_analysis.get("projected_units") is not None
+            else None
+        )
+        return {
+            "household_id": _normalize_raw_household_id(household_id),
+            "billing_cycle_days": max(1, min(65, resolved_cycle)),
+            "appliances": stamped,
+            "meter_projected_units": meter_proj,
+        }
+
     def record_reading_and_analysis(
         self,
         household_id: str,

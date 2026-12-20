@@ -35,7 +35,15 @@ from aws_services import (
     InvalidPaginationTokenError,
     generate_sample_bill_png,
 )
-from tariff_engine import TARIFF_REGISTRY, calculate_bill, list_tariffs, project_monthly_curve
+from tariff_engine import (
+    APPLIANCE_CATALOG,
+    TARIFF_REGISTRY,
+    calculate_bill,
+    calculate_household_appliance_profile,
+    list_tariffs,
+    project_monthly_curve,
+    validate_and_normalize_appliances,
+)
 from weather import fetch_cold_wave_forecast
 
 logger = logging.getLogger(__name__)
@@ -72,7 +80,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -330,6 +338,20 @@ class HouseholdMemberAddRequest(BaseModel):
     member_email: str | None = Field(None, max_length=254)
 
 
+class ApplianceConfigInput(BaseModel):
+    appliance_id: str = Field(..., min_length=1, max_length=64)
+    name: str | None = Field(None, max_length=80)
+    wattage: float
+    quantity: int
+    daily_hours: float
+    days_per_month: float
+
+
+class AppliancesUpdateRequest(BaseModel):
+    appliances: list[ApplianceConfigInput] = Field(default_factory=list, max_length=40)
+    billing_cycle_days: int | None = Field(None, ge=1, le=65)
+
+
 def get_current_user(authorization: str | None = Header(None)) -> AuthUser:
     """Validate Authorization Bearer JWT and return verified caller identity."""
     try:
@@ -482,6 +504,84 @@ def get_sample_bills() -> dict[str, Any]:
     return {"samples": list(SAMPLE_BILLS.values())}
 
 
+@app.get("/api/appliances/catalog")
+def get_appliances_catalog() -> dict[str, Any]:
+    """Return suggested household appliance templates (estimates only, not user state)."""
+    return {"catalog": APPLIANCE_CATALOG}
+
+
+@app.get("/api/households/{household_id}/appliances")
+def get_household_appliances_endpoint(
+    household_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the authenticated household's saved appliances and computed energy summary."""
+    try:
+        stored = aws.get_household_appliances(household_id, current_user.sub)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    profile_summary = calculate_household_appliance_profile(
+        stored["appliances"],
+        billing_cycle_days=stored["billing_cycle_days"],
+        meter_projected_kwh=stored.get("meter_projected_units"),
+    )
+    return {
+        "household_id": stored["household_id"],
+        "billing_cycle_days": stored["billing_cycle_days"],
+        "appliances": stored["appliances"],
+        "appliance_profile": profile_summary,
+    }
+
+
+@app.put("/api/households/{household_id}/appliances")
+def update_household_appliances_endpoint(
+    household_id: str,
+    req: AppliancesUpdateRequest,
+    current_user: AuthUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Validate and save user-selected appliances cleanly on the household PROFILE record."""
+    try:
+        existing_profile = aws.require_household_access(household_id, current_user.sub)
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    profile_cycle = int(existing_profile.get("billing_cycle_days") or 30)
+    if req.billing_cycle_days is not None:
+        max_allowed_days = int(req.billing_cycle_days)
+        effective_cycle_days = int(req.billing_cycle_days)
+    else:
+        max_allowed_days = max(31, profile_cycle) if profile_cycle > 31 else 31
+        effective_cycle_days = profile_cycle
+
+    try:
+        clean_appliances = validate_and_normalize_appliances(
+            [item.model_dump() for item in req.appliances],
+            max_days_per_month=max_allowed_days,
+        )
+        saved = aws.save_household_appliances(
+            household_id=household_id,
+            actor_sub=current_user.sub,
+            appliances=clean_appliances,
+            billing_cycle_days=req.billing_cycle_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AWSServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    profile_summary = calculate_household_appliance_profile(
+        saved["appliances"],
+        billing_cycle_days=effective_cycle_days,
+        meter_projected_kwh=saved.get("meter_projected_units"),
+    )
+    return {
+        "household_id": saved["household_id"],
+        "billing_cycle_days": saved["billing_cycle_days"],
+        "appliances": saved["appliances"],
+        "appliance_profile": profile_summary,
+    }
+
+
 @app.get("/api/households")
 def list_households(current_user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
     """List households owned by or shared with the authenticated caller (uses Query, never Scan)."""
@@ -585,6 +685,7 @@ def load_sample_bill(
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         sample_payload = {
             **sample,
+            "appliances": [],
             "bill_documents": [
                 {
                     "doc_id": doc_id,
@@ -721,9 +822,10 @@ async def analyze(
     current_user: AuthUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     hh_id = (req.household_id or "").strip() or None
+    verified_profile: dict[str, Any] | None = None
     if hh_id is not None:
         try:
-            aws.require_household_access(hh_id, current_user.sub)
+            verified_profile = aws.require_household_access(hh_id, current_user.sub)
         except HouseholdAccessDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except AWSServiceError as exc:
@@ -784,11 +886,27 @@ async def analyze(
         persistence_status = "error"
         persistence_warning = str(exc)
 
+    saved_apps = (
+        list(verified_profile.get("appliances"))
+        if verified_profile and isinstance(verified_profile.get("appliances"), list)
+        else []
+    )
+    appliance_profile = (
+        calculate_household_appliance_profile(
+            saved_apps,
+            billing_cycle_days=req.billing_cycle_days,
+            meter_projected_kwh=projection["projected_bill"]["units"],
+        )
+        if saved_apps
+        else None
+    )
+
     return {
         "household_id": hh_id or f"hh_{uuid.uuid4().hex[:12]}",
         "units_used_so_far": round(units_used_so_far, 1),
         "weather": weather,
         "projection": projection,
+        "appliance_profile": appliance_profile,
         "persistence_status": persistence_status,
         "persistence_warning": persistence_warning,
         "history_record_key": history_record_key,
@@ -835,6 +953,10 @@ async def detective(
     if not effective_roommates and verified_profile and isinstance(verified_profile.get("roommates"), list):
         effective_roommates = verified_profile["roommates"]
 
+    effective_appliances: list[dict[str, Any]] | None = (
+        list(verified_profile.get("appliances") or []) if verified_profile is not None else None
+    )
+
     def _read_scoped_history(requested_hh: str, limit: int) -> dict[str, Any]:
         if not scoped_hh_id or requested_hh.strip() != scoped_hh_id:
             return {"error": "Cross-household history access denied.", "items": []}
@@ -880,6 +1002,7 @@ async def detective(
             history_reader=_read_scoped_history if scoped_hh_id else None,
             connection_phase=req.connection_phase,
             fac_per_unit=req.fac_per_unit,
+            configured_appliances=effective_appliances,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -950,18 +1073,23 @@ def aws_logs(_admin_user: AuthUser = Depends(require_admin_user)) -> dict[str, A
 
 @app.get("/api/bill-calc")
 def quick_bill_calc(
-    units: float,
+    units: float = Query(..., ge=0, le=50000),
     tariff_id: str = "DELHI_BSES",
-    sanctioned_kw: float = 2.0,
-    billing_cycle_days: int = 30,
+    sanctioned_kw: float = Query(2.0, gt=0),
+    billing_cycle_days: int = Query(30, ge=1, le=65),
     connection_phase: int | None = None,
     fac_per_unit: float | None = None,
 ) -> dict[str, Any]:
-    return calculate_bill(
-        units=units,
-        sanctioned_kw=sanctioned_kw,
-        tariff_id=tariff_id,
-        billing_cycle_days=billing_cycle_days,
-        connection_phase=connection_phase,
-        fac_per_unit=fac_per_unit,
-    )
+    if tariff_id not in TARIFF_REGISTRY:
+        raise HTTPException(status_code=422, detail=f"Unknown tariff_id '{tariff_id}'.")
+    try:
+        return calculate_bill(
+            units=units,
+            sanctioned_kw=sanctioned_kw,
+            tariff_id=tariff_id,
+            billing_cycle_days=billing_cycle_days,
+            connection_phase=connection_phase,
+            fac_per_unit=fac_per_unit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

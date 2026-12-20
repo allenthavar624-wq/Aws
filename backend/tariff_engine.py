@@ -642,3 +642,357 @@ def evaluate_tariff_cliff_risk(
         "variable_charges_unavailable": bill_at_projected.get("variable_charges_unavailable", []),
         "is_estimate": bill_at_projected.get("is_estimate", False),
     }
+
+
+# ---------------------------------------------------------------------------
+# Household Selectable Appliances Catalog, Validation & Profiling (Batch 5A.1)
+# ---------------------------------------------------------------------------
+
+APPLIANCE_CATALOG: list[dict[str, Any]] = [
+    {
+        "appliance_id": "room_heater",
+        "name": "Room Heater",
+        "icon": "Flame",
+        "default_wattage": 2000,
+        "default_quantity": 1,
+        "default_daily_hours": 5.0,
+        "default_days_per_month": 30,
+        "category": "heating",
+        "variable_duty_cycle": False,
+        "description": "Suggested estimate for room heater / oil-filled radiator. Actual draw varies with thermostat setting.",
+    },
+    {
+        "appliance_id": "geyser",
+        "name": "Geyser / Water Heater",
+        "icon": "Thermometer",
+        "default_wattage": 2000,
+        "default_quantity": 1,
+        "default_daily_hours": 1.0,
+        "default_days_per_month": 30,
+        "category": "water_heating",
+        "variable_duty_cycle": False,
+        "description": "Suggested estimate for storage or instant electric water heater.",
+    },
+    {
+        "appliance_id": "air_conditioner",
+        "name": "Air Conditioner",
+        "icon": "Snowflake",
+        "default_wattage": 1500,
+        "default_quantity": 1,
+        "default_daily_hours": 6.0,
+        "default_days_per_month": 30,
+        "category": "cooling",
+        "variable_duty_cycle": True,
+        "description": "Suggested starting wattage; compressor cycles on and off so actual running power is a simplified estimate.",
+    },
+    {
+        "appliance_id": "refrigerator",
+        "name": "Refrigerator",
+        "icon": "Refrigerator",
+        "default_wattage": 150,
+        "default_quantity": 1,
+        "default_daily_hours": 8.0,
+        "default_days_per_month": 30,
+        "category": "kitchen",
+        "variable_duty_cycle": True,
+        "description": "Simplified duty-cycle estimate using average running wattage (150W) across ~8 equivalent running hours per day.",
+    },
+    {
+        "appliance_id": "washing_machine",
+        "name": "Washing Machine",
+        "icon": "WashingMachine",
+        "default_wattage": 500,
+        "default_quantity": 1,
+        "default_daily_hours": 1.0,
+        "default_days_per_month": 15,
+        "category": "laundry",
+        "variable_duty_cycle": True,
+        "description": "Suggested wash cycle average (higher if using built-in hot water heating).",
+    },
+    {
+        "appliance_id": "induction_cooktop",
+        "name": "Induction Cooktop",
+        "icon": "CookingPot",
+        "default_wattage": 1800,
+        "default_quantity": 1,
+        "default_daily_hours": 1.5,
+        "default_days_per_month": 30,
+        "category": "kitchen",
+        "variable_duty_cycle": True,
+        "description": "Suggested average cooking wattage estimate across active heat settings.",
+    },
+    {
+        "appliance_id": "microwave",
+        "name": "Microwave",
+        "icon": "Microwave",
+        "default_wattage": 1200,
+        "default_quantity": 1,
+        "default_daily_hours": 0.5,
+        "default_days_per_month": 30,
+        "category": "kitchen",
+        "variable_duty_cycle": False,
+        "description": "Suggested reheating and quick-cooking wattage estimate.",
+    },
+    {
+        "appliance_id": "electric_kettle",
+        "name": "Electric Kettle",
+        "icon": "Coffee",
+        "default_wattage": 1500,
+        "default_quantity": 1,
+        "default_daily_hours": 0.25,
+        "default_days_per_month": 30,
+        "category": "kitchen",
+        "variable_duty_cycle": False,
+        "description": "Suggested boiling-water usage estimate (~15 minutes/day).",
+    },
+    {
+        "appliance_id": "electric_iron",
+        "name": "Electric Iron",
+        "icon": "Zap",
+        "default_wattage": 1200,
+        "default_quantity": 1,
+        "default_daily_hours": 0.5,
+        "default_days_per_month": 15,
+        "category": "laundry",
+        "variable_duty_cycle": True,
+        "description": "Suggested clothes-pressing estimate; thermostat cycles off periodically.",
+    },
+    {
+        "appliance_id": "television",
+        "name": "Television",
+        "icon": "Tv",
+        "default_wattage": 120,
+        "default_quantity": 1,
+        "default_daily_hours": 4.0,
+        "default_days_per_month": 30,
+        "category": "entertainment",
+        "variable_duty_cycle": False,
+        "description": "Suggested LED/Smart TV average viewing wattage estimate.",
+    },
+    {
+        "appliance_id": "ceiling_fan",
+        "name": "Ceiling Fan",
+        "icon": "Fan",
+        "default_wattage": 75,
+        "default_quantity": 2,
+        "default_daily_hours": 10.0,
+        "default_days_per_month": 30,
+        "category": "cooling",
+        "variable_duty_cycle": False,
+        "description": "Suggested standard induction fan estimate (~35W for BLDC fans).",
+    },
+    {
+        "appliance_id": "other_appliances",
+        "name": "Other Appliances",
+        "icon": "Plug",
+        "default_wattage": 100,
+        "default_quantity": 1,
+        "default_daily_hours": 2.0,
+        "default_days_per_month": 30,
+        "category": "other",
+        "variable_duty_cycle": True,
+        "description": "Simplified estimate for Wi-Fi router, desktop/laptop, water pump, or small devices.",
+    },
+]
+
+APPLIANCE_CATALOG_BY_ID: dict[str, dict[str, Any]] = {item["appliance_id"]: item for item in APPLIANCE_CATALOG}
+
+
+def validate_and_normalize_appliances(
+    appliances: list[dict[str, Any]],
+    max_days_per_month: int = 31,
+) -> list[dict[str, Any]]:
+    """Validate user-selected appliance configs and return clean normalized records."""
+    if not isinstance(appliances, list):
+        raise ValueError("appliances must be a list.")
+    if len(appliances) > 40:
+        raise ValueError("A household can configure at most 40 appliances.")
+    if max_days_per_month < 1 or max_days_per_month > 65:
+        raise ValueError("Maximum days per month must be between 1 and 65.")
+
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, raw in enumerate(appliances):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Appliance entry #{idx + 1} must be an object.")
+
+        app_id = str(raw.get("appliance_id") or "").strip()
+        if not app_id or len(app_id) > 64:
+            raise ValueError(f"Appliance entry #{idx + 1} has an invalid appliance_id.")
+        if app_id in seen_ids:
+            raise ValueError(f"Duplicate appliance '{app_id}' in household configuration.")
+        seen_ids.add(app_id)
+
+        name = str(raw.get("name") or APPLIANCE_CATALOG_BY_ID.get(app_id, {}).get("name") or "").strip()
+        if not name or len(name) > 80:
+            raise ValueError(f"Appliance name for '{app_id}' must be 1 to 80 characters.")
+        if any(ord(c) < 32 for c in name):
+            raise ValueError(f"Appliance name for '{app_id}' contains invalid characters.")
+
+        raw_w = raw.get("wattage")
+        if isinstance(raw_w, bool):
+            raise ValueError(f"Wattage for '{name}' must be a positive number.")
+        try:
+            wattage = float(raw_w)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Wattage for '{name}' must be a valid number.") from exc
+        if not math.isfinite(wattage) or wattage <= 0 or wattage > 25000:
+            raise ValueError(f"Wattage for '{name}' must be greater than 0 and at most 25,000 W.")
+
+        raw_q = raw.get("quantity")
+        if isinstance(raw_q, bool):
+            raise ValueError(f"Quantity for '{name}' must be a positive whole number.")
+        try:
+            q_num = float(raw_q)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Quantity for '{name}' must be a positive integer.") from exc
+        if not math.isfinite(q_num) or q_num != int(q_num) or int(q_num) < 1 or int(q_num) > 50:
+            raise ValueError(f"Quantity for '{name}' must be a positive whole number between 1 and 50.")
+        quantity = int(q_num)
+
+        raw_h = raw.get("daily_hours")
+        if isinstance(raw_h, bool):
+            raise ValueError(f"Daily hours for '{name}' must be a number between 0 and 24.")
+        try:
+            daily_hours = float(raw_h)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Daily hours for '{name}' must be a valid number.") from exc
+        if not math.isfinite(daily_hours) or daily_hours < 0 or daily_hours > 24:
+            raise ValueError(f"Daily hours for '{name}' must be between 0 and 24 hours.")
+
+        raw_d = raw.get("days_per_month")
+        if isinstance(raw_d, bool):
+            raise ValueError(f"Days used per month for '{name}' must be a valid number.")
+        try:
+            days_per_month = float(raw_d)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Days used per month for '{name}' must be a valid number.") from exc
+        if not math.isfinite(days_per_month) or days_per_month < 0 or days_per_month > max_days_per_month:
+            raise ValueError(
+                f"Days used per month for '{name}' must be between 0 and {max_days_per_month}."
+            )
+
+        clean_item: dict[str, Any] = {
+            "appliance_id": app_id,
+            "name": name,
+            "wattage": int(wattage) if wattage == int(wattage) else round(wattage, 2),
+            "quantity": quantity,
+            "daily_hours": round(daily_hours, 2),
+            "days_per_month": int(days_per_month) if days_per_month == int(days_per_month) else round(days_per_month, 1),
+        }
+        if raw.get("updated_at"):
+            clean_item["updated_at"] = str(raw["updated_at"])
+        normalized.append(clean_item)
+
+    return normalized
+
+
+def calculate_household_appliance_profile(
+    appliances: list[dict[str, Any]],
+    billing_cycle_days: int = 30,
+    meter_projected_kwh: float | None = None,
+) -> dict[str, Any]:
+    """Compute explanatory appliance energy estimates using the exact billing cycle without double-counting bills."""
+    cycle_days = max(1, min(65, int(billing_cycle_days)))
+    if not appliances:
+        return {
+            "configured_count": 0,
+            "billing_cycle_days": cycle_days,
+            "total_daily_kwh": 0.0,
+            "total_estimated_kwh": 0.0,
+            "highest_consumer": None,
+            "appliances": [],
+            "meter_comparison": None,
+        }
+
+    computed_rows: list[dict[str, Any]] = []
+    for raw in appliances:
+        app_id = str(raw.get("appliance_id") or "")
+        catalog_meta = APPLIANCE_CATALOG_BY_ID.get(app_id, {})
+        wattage = float(raw["wattage"])
+        quantity = int(raw["quantity"])
+        daily_hours = float(raw["daily_hours"])
+        configured_days = float(raw["days_per_month"])
+        effective_days = min(configured_days, float(cycle_days))
+
+        daily_kwh = round((wattage * quantity * daily_hours) / 1000.0, 2)
+        estimated_kwh = round((wattage * quantity * daily_hours * effective_days) / 1000.0, 2)
+
+        computed_rows.append(
+            {
+                "appliance_id": app_id,
+                "name": str(raw.get("name") or catalog_meta.get("name") or app_id),
+                "icon": catalog_meta.get("icon", "Plug"),
+                "category": catalog_meta.get("category", "other"),
+                "variable_duty_cycle": bool(catalog_meta.get("variable_duty_cycle", False)),
+                "wattage": int(wattage) if wattage == int(wattage) else round(wattage, 2),
+                "quantity": quantity,
+                "daily_hours": round(daily_hours, 2),
+                "days_per_month": int(configured_days) if configured_days == int(configured_days) else round(configured_days, 1),
+                "effective_days": int(effective_days) if effective_days == int(effective_days) else round(effective_days, 1),
+                "daily_kwh": daily_kwh,
+                "estimated_kwh": estimated_kwh,
+                "updated_at": raw.get("updated_at"),
+            }
+        )
+
+    computed_rows.sort(key=lambda r: (-r["estimated_kwh"], r["name"].lower()))
+    total_estimated_kwh = round(sum(r["estimated_kwh"] for r in computed_rows), 2)
+    total_daily_kwh = round(sum(r["daily_kwh"] for r in computed_rows), 2)
+
+    for row in computed_rows:
+        row["share_pct"] = round((row["estimated_kwh"] / total_estimated_kwh) * 100.0, 1) if total_estimated_kwh > 0 else 0.0
+
+    highest = (
+        {
+            "appliance_id": computed_rows[0]["appliance_id"],
+            "name": computed_rows[0]["name"],
+            "estimated_kwh": computed_rows[0]["estimated_kwh"],
+            "share_pct": computed_rows[0]["share_pct"],
+        }
+        if computed_rows and total_estimated_kwh > 0
+        else None
+    )
+
+    meter_comparison: dict[str, Any] | None = None
+    if meter_projected_kwh is not None and math.isfinite(float(meter_projected_kwh)):
+        meter_u = round(max(0.0, float(meter_projected_kwh)), 1)
+        diff = round(meter_u - total_estimated_kwh, 1)
+        if total_estimated_kwh > meter_u + 5.0:
+            status = "estimates_exceed_meter"
+            explanation = (
+                f"Your appliance usage estimate ({total_estimated_kwh} units over {cycle_days} days) is higher than "
+                f"your meter-based estimate ({meter_u} units). Your configured hours or wattage assumptions may be higher "
+                f"than your actual household usage."
+            )
+        elif diff > 25.0:
+            status = "potentially_unexplained"
+            explanation = (
+                f"Your meter-based monthly estimate ({meter_u} units) is {diff} units higher than your configured "
+                f"appliances ({total_estimated_kwh} units). This difference is potentially unexplained usage from unlisted "
+                f"appliances, standby devices, or longer actual run times."
+            )
+        else:
+            status = "aligned"
+            explanation = (
+                f"Your configured appliance estimate ({total_estimated_kwh} units over {cycle_days} days) aligns "
+                f"closely with your meter-based monthly estimate ({meter_u} units)."
+            )
+        meter_comparison = {
+            "meter_projected_kwh": meter_u,
+            "appliance_estimated_kwh": total_estimated_kwh,
+            "difference_kwh": diff,
+            "status": status,
+            "explanation": explanation,
+        }
+
+    return {
+        "configured_count": len(computed_rows),
+        "billing_cycle_days": cycle_days,
+        "total_daily_kwh": total_daily_kwh,
+        "total_estimated_kwh": total_estimated_kwh,
+        "highest_consumer": highest,
+        "appliances": computed_rows,
+        "meter_comparison": meter_comparison,
+    }

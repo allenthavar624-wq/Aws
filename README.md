@@ -9,8 +9,9 @@ Built for **Winter Hacks (Event 03 · Bharat Builds Tour — WeMakeDevs × AWS B
 ## Why BijliGuard?
 * **Zero Daily Manual Logging:** Upload last month's electricity bill once (`Amazon S3` + `Amazon Textract`) and enter/check your 5-digit meter reading just 2–3 times a month.
 * **Cold-Wave Forecast Modeling:** Fetches live 7-day night temperatures from **Open-Meteo** to forecast extra heater/geyser surge before it hits your bill.
-* **20-Second "Energy Detective" (`Strands Agents`):** Without needing smart plugs, our **`Strands Agents`** toolset reconciles your extra kWh/day against 4 quick diagnostic answers—pinpointing likely culprits or flagging **Unexplained Phantom Loads** (faulty geyser thermostat / fridge seal).
-* **Data-Driven Indian Tariff Engine:** Supports **Delhi (BSES/TPDDL 200-unit cliff)**, **UP (UPPCL)**, **Punjab (PSPCL)**, **Maharashtra (MSEDCL)**, and **PG Sub-Meter Flat Rates** via declarative JSON rules—plus **Shared Flatmate Fair-Split** so one roommate's 2000W heater doesn't penalize everyone equally.
+* **User-Selectable "My Appliances" & Consumption Profiling:** Select only the appliances your household actually owns (12 appliance categories with editable wattage, quantity, daily hours, and monthly days), view Recharts **Estimated Appliance Consumption** rankings, and compare estimates against actual meter readings without double-counting bills.
+* **AI "Energy Detective" (`Strands Agents` + `Amazon Bedrock`):** Reconciles household electricity spikes against your selected appliances only (never assuming unselected equipment like AC), catches potential unexplained standby loads, enforces household privacy/safety guardrails, and falls back deterministically offline.
+* **Data-Driven Indian Tariff Engine:** Supports **Delhi (BSES/TPDDL 200-unit cliff)**, **UP (UPPCL)**, **Punjab (PSPCL)**, **Maharashtra (MSEDCL MERC Case No. 75 of 2025 with separate fixed, energy, wheeling, duty & FAC)**, and **PG Sub-Meter Flat Rates** via declarative JSON rules—plus **Shared Flatmate Fair-Split** over actual billing cycles.
 * **Proactive Watchdog (`EventBridge` + `Amazon SNS`):** Automatically alerts households before crossing a tariff cliff.
 
 ---
@@ -108,12 +109,14 @@ Open **http://localhost:5173** in your browser (`vite.config.ts` proxies `/api/*
 #### 4. Try It Right Away
 * Sign in or create a local-dev account (when launched with [`start.ps1`](start.ps1), opt-in local development authentication is automatically enabled; for manual `uvicorn` startup set `$env:LOCAL_AUTH_ENABLED="true"` and `$env:LOCAL_AUTH_SECRET` to a random 32+ character string — disabled unconditionally in live AWS mode where Amazon Cognito handles auth).
 * Click any built-in **Sample Bill** preset (Delhi BSES 200-unit cliff, Noida Shared Flat, or PG Sub-Meter), or upload a sample bill from [`demo_bills/`](demo_bills/) (then enter a current 5-digit meter reading and days elapsed).
-* Ask questions in **Energy Detective** (runs in verified Deterministic Fallback mode locally unless `BEDROCK_MODEL_ID` + AWS Bedrock access are configured).
+* Navigate across the 5-tab consumer dashboard (**Home**, **My Usage**, **Save Electricity**, **My Bills**, **Settings**).
+* In **My Usage**, select only the appliances you own in **My Appliances**, customize wattage/quantity/hours/days, save them to DynamoDB (`Save Appliances`), and inspect the **Estimated Appliance Consumption** Recharts breakdown alongside your meter chart and saved reading history.
+* Ask questions in **Ask BijliGuard** (`Save Electricity` tab — runs in verified Deterministic Fallback mode locally unless `BEDROCK_MODEL_ID` + AWS Bedrock access are configured).
 * Adjust **What-If** heater/geyser sliders, test **Shared Flatmate Fair-Split**, inspect **Saved Meter Reading History**, generate short-lived bill download links, or trigger a simulated **SNS Slab Alert**.
 
 #### 5. Run All Tests & Checks
 ```powershell
-# Backend test suite (91 tests across Batches 2A-4C)
+# Backend test suite (143 tests across Batches 2A-5A.1)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v tests/
 
@@ -176,7 +179,7 @@ Reference placeholders in [`.env.example`](.env.example):
 `HouseholdsTable` (`template.yaml`) uses a composite key single-table design:
 * **Partition Key (`HASH`):** `household_id` (`String`)
 * **Sort Key (`RANGE`):** `record_key` (`String`)
-  * `HOUSEHOLD#<id>` + `PROFILE` — household metadata, `owner_sub`, `member_subs`, private `bill_documents`, & latest snapshot
+  * `HOUSEHOLD#<id>` + `PROFILE` — household metadata, `owner_sub`, `member_subs`, private `bill_documents`, user-selected `appliances`, & latest snapshot
   * `HOUSEHOLD#<id>` + `READING#<utc_iso_timestamp>` — immutable chronological meter readings
   * `HOUSEHOLD#<id>` + `ANALYSIS#<utc_iso_timestamp>` — linked analysis snapshot
   * `HOUSEHOLD#<id>` + `ALERT#<fingerprint>` — idempotent EventBridge watchdog lock (`PENDING` / `SENT` / `FAILED`)
@@ -279,8 +282,8 @@ Replace `<API_URL>` with the `ApiUrl` output from `sam deploy` (without trailing
   * [`template.yaml`](template.yaml) provisions an **Amazon Cognito User Pool** (`BijliGuardUserPool`), public SPA **UserPoolClient** (`BijliGuardUserPoolClient`), and an `admins` **UserPoolGroup** (`BijliGuardAdminsGroup`), enforced at API Gateway via `CognitoAuthorizer` (with `aws.cognito.signin.user.admin` scope).
   * FastAPI performs defense-in-depth JWT verification in [`backend/auth.py`](backend/auth.py) (`RS256` signature via Cognito JWKS, `exp`, `iss`, `client_id` / `aud`, `token_use`), unconditionally disabling local dev auth in live AWS / Lambda environments.
 * **Protected Endpoint Matrix:**
-  * **Public (`Authorizer: NONE`):** `GET /api/health` (sanitized; no logs/ARNs), `GET /api/auth/config`, `GET /api/tariffs`, `GET /api/sample-bills`, `GET /api/bill-calc`, plus local-dev-only `/api/auth/{register,login,refresh}` (`403` in live mode).
-  * **Authenticated Owner / Member Required (`401` missing/invalid JWT, uniform `403` non-owner/non-existent ID):** `GET/POST /api/households`, `POST /api/households/{id}/members` (owner-only), `GET /api/households/{id}/bills`, `GET /api/households/{id}/bills/{doc_id}/url` (300s presigned S3 GET URL), `GET /api/households/{id}/history`, `POST /api/sample-bills/{id}/load`, `POST /api/upload-bill`, `POST /api/analyze`, `POST /api/detective`, `POST /api/alerts/trigger` (also blocks subscribing another user's email for non-admins).
+  * **Public (`Authorizer: NONE`):** `GET /api/health` (sanitized; no logs/ARNs), `GET /api/auth/config`, `GET /api/tariffs`, `GET /api/sample-bills`, `GET /api/appliances/catalog`, `GET /api/bill-calc`, plus local-dev-only `/api/auth/{register,login,refresh}` (`403` in live mode).
+  * **Authenticated Owner / Member Required (`401` missing/invalid JWT, uniform `403` non-owner/non-existent ID):** `GET/POST /api/households`, `POST /api/households/{id}/members` (owner-only), `GET/PUT /api/households/{id}/appliances`, `GET /api/households/{id}/bills`, `GET /api/households/{id}/bills/{doc_id}/url` (300s presigned S3 GET URL), `GET /api/households/{id}/history`, `POST /api/sample-bills/{id}/load`, `POST /api/upload-bill`, `POST /api/analyze`, `POST /api/detective`, `POST /api/alerts/trigger` (also blocks subscribing another user's email for non-admins).
   * **Admin Role / Cognito `admins` Group Only (`403` for normal users):** `GET /api/aws-logs`.
 * **S3, Upload & Agent Safeguards:**
   * S3 `BillsBucket` enforces `PublicAccessBlockConfiguration` and SSE-S3 `AES256` encryption; objects are stored privately under `households/<hh_id>/bills/<uuid>_<sanitized_name>` and never exposed via permanent public URLs.
@@ -297,25 +300,27 @@ Aws/
 ├── samconfig.toml             # Non-secret SAM CLI build/deploy defaults
 ├── .env.example               # Safe placeholder environment variables
 ├── DEPENDENCIES.md            # Complete manifest of all installed Python & npm packages
+├── AI_EVALUATION_REPORT.md    # Batch 4D mocked Strands AI quality & safety evaluation summary
 ├── setup.ps1                  # One-command Windows dependency installer
 ├── setup.sh                   # One-command macOS/Linux dependency installer
 ├── start.ps1                  # Portable Windows launcher (starts backend + frontend)
 ├── demo_bills/                # Ready-to-upload sample bill images & text files
 ├── backend/
-│   ├── app.py                 # FastAPI API, upload guards, CORS & /api/detective Q&A
+│   ├── app.py                 # FastAPI API, upload guards, CORS, appliances & /api/detective Q&A
 │   ├── auth.py                # Cognito RS256 JWKS verification & opt-in local dev JWTs
-│   ├── tariff_engine.py       # Declarative JSON slab + subsidy cliff projector
+│   ├── tariff_engine.py       # Declarative JSON slab projector & appliance consumption profiler
 │   ├── tariffs.json           # Verified DISCOM tariff configs + PG sub-meter mode
 │   ├── weather.py             # Live Open-Meteo 7-day cold-wave forecast fetcher
 │   ├── aws_services.py        # boto3 S3, DynamoDB, Textract, SNS & EventBridge integration
 │   ├── agent_detective.py     # Strands Agents SDK + Bedrock Energy Detective & Fair-Split tools
 │   ├── lambda_handler.py      # AWS Lambda / Mangum entrypoint
 │   ├── watchdog_handler.py    # EventBridge scheduled cold-wave watchdog
+│   ├── tests/                 # Automated pytest suite across Batches 2A–5A.1 (143 tests)
 │   ├── requirements.txt       # Pinned-range Lambda runtime dependencies
 │   ├── requirements-dev.txt   # Local dev & test dependencies (uvicorn, moto, pytest, PyYAML)
 │   ├── requirements-lock.txt  # Exact frozen Python environment snapshot
 │   └── .samignore             # Excludes venv, tests, git, .env, local DBs from Lambda
-└── frontend/                  # Vite + React 19 + TypeScript + Tailwind + Recharts dashboard
+└── frontend/                  # Vite + React 19 + TypeScript + Tailwind + Recharts dashboard (5 tabs + My Appliances)
 ```
 
 ---

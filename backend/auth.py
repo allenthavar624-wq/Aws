@@ -77,9 +77,15 @@ def is_live_mode_env(live_mode_override: bool | None = None) -> bool:
     return is_lambda or has_creds
 
 
+def is_cognito_configured() -> bool:
+    """Return True when Amazon Cognito User Pool ID and App Client ID are both configured."""
+    cfg = get_cognito_config()
+    return bool(cfg["user_pool_id"] and cfg["client_id"])
+
+
 def is_local_auth_enabled(live_mode_override: bool | None = None) -> bool:
-    """Local dev authentication is ALWAYS disabled in live mode and opt-in otherwise."""
-    if is_live_mode_env(live_mode_override):
+    """Local dev auth is ALWAYS disabled in live AWS mode or whenever Cognito is configured."""
+    if is_live_mode_env(live_mode_override) or is_cognito_configured():
         return False
     return (os.getenv("LOCAL_AUTH_ENABLED") or "false").strip().lower() in ("1", "true", "yes")
 
@@ -457,20 +463,15 @@ def verify_bearer_token(
     cognito_cfg = get_cognito_config()
     cognito_configured = bool(cognito_cfg["user_pool_id"] and cognito_cfg["client_id"])
 
-    if live:
-        # In live AWS mode, Cognito is the ONLY valid identity provider.
+    if live or cognito_configured:
+        # When live AWS mode is active OR Cognito is configured, never fall back to local dev JWTs
         return verify_cognito_jwt(token)
 
-    # Non-live mode: inspect unverified alg strictly to pick validator cleanly without trusting unverified claims.
     try:
         alg = jwt.get_unverified_header(token).get("alg")
     except InvalidTokenError as exc:
         raise AuthError("Malformed authentication token.", status_code=401) from exc
 
-    if alg == "RS256" and cognito_configured:
-        return verify_cognito_jwt(token)
     if alg == "HS256" and is_local_auth_enabled(live_mode_override):
         return verify_local_jwt(token, expected_use="access", live_mode_override=live_mode_override)
-    if cognito_configured:
-        raise AuthError("Unsupported token algorithm for Cognito.", status_code=401)
     raise AuthError("Authentication is not enabled or token algorithm is rejected.", status_code=401)
