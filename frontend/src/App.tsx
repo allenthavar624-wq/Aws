@@ -1797,6 +1797,11 @@ export default function App() {
               awsMode={awsMode}
               awsLogs={awsLogs}
               detective={detective}
+              activeDocId={activeDocId}
+              historyCount={historyItems.length}
+              latestReadingKey={historyItems.length > 0 ? historyItems[historyItems.length - 1].record_key : null}
+              savedAppliancesCount={savedAppliances.length}
+              alertSentMsg={alertSentMsg}
             />
           )}
           </Suspense>

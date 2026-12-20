@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Activity, Home, LogOut, ShieldCheck, Sliders, Users, Zap } from 'lucide-react'
+import { Activity, Bell, ChevronDown, ChevronUp, Cloud, Database, FileText, Home, LogOut, ShieldCheck, Sliders, Sparkles, Users, Zap } from 'lucide-react'
 import type {
   AuthSession,
   AwsLogEntry,
@@ -41,6 +41,11 @@ interface SettingsViewProps {
   awsMode: string
   awsLogs: AwsLogEntry[]
   detective: DetectiveResponse | null
+  activeDocId?: string | null
+  historyCount?: number
+  latestReadingKey?: string | null
+  savedAppliancesCount?: number
+  alertSentMsg?: string | null
 }
 
 export function SettingsView({
@@ -75,8 +80,14 @@ export function SettingsView({
   awsMode,
   awsLogs,
   detective,
+  activeDocId = null,
+  historyCount = 0,
+  latestReadingKey = null,
+  savedAppliancesCount = 0,
+  alertSentMsg = null,
 }: SettingsViewProps) {
   const [showAdminDiag, setShowAdminDiag] = useState(false)
+  const [showCloudProof, setShowCloudProof] = useState(false)
 
   return (
     <div className="space-y-6">
@@ -304,6 +315,134 @@ export function SettingsView({
           <LogOut className="h-4 w-4" />
           Sign out
         </button>
+      </section>
+
+      {/* Collapsed-by-default Household AWS Pipeline Proof (Current Household State Only) */}
+      <section className="rounded-3xl bg-white border border-slate-200/80 p-5 sm:p-6 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-2xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+              <Cloud className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Cloud &amp; AWS Pipeline (This Household)</h3>
+              <p className="text-xs text-slate-500">
+                Technical proof of how AWS SDKs, Strands Agents, and storage power your current session
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowCloudProof((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer transition"
+          >
+            <span>{showCloudProof ? 'Hide details' : 'Show AWS details'}</span>
+            {showCloudProof ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+
+        {showCloudProof && (
+          <div className="space-y-3 pt-2 border-t border-slate-100 text-xs">
+            <div className="rounded-2xl bg-slate-900 text-slate-100 p-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-slate-400">Runtime engine: </span>
+                <span className="font-mono font-semibold text-green-400">{awsMode}</span>
+              </div>
+              <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 text-sky-300">
+                {session.provider === 'cognito' ? 'Auth: Amazon Cognito RS256' : 'Auth: Local Dev JWT (Cognito in SAM)'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {/* S3 + Textract */}
+              <div className="rounded-2xl bg-[#f8faf8] border border-slate-200/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 font-bold text-slate-900">
+                  <FileText className="h-4 w-4 text-green-700" />
+                  <span>Amazon S3 + Amazon Textract</span>
+                </div>
+                <p className="text-slate-600">
+                  Bill store: <code className="font-mono text-[11px] bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                    {activeDocId ? `BillsBucket / doc=${activeDocId}` : 'No uploaded bill document attached'}
+                  </code>
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Private SSE-AES256 bucket (<code>s3.put_object</code>, 300s presigned URLs) +{' '}
+                  <code>DetectDocumentText</code> field extraction.
+                </p>
+              </div>
+
+              {/* DynamoDB */}
+              <div className="rounded-2xl bg-[#f8faf8] border border-slate-200/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 font-bold text-slate-900">
+                  <Database className="h-4 w-4 text-green-700" />
+                  <span>Amazon DynamoDB (Single-Table)</span>
+                </div>
+                <p className="text-slate-600 break-all">
+                  PK:{' '}
+                  <code className="font-mono text-[11px] bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                    {householdId ? `HOUSEHOLD#${householdId}` : 'No active household'}
+                  </code>
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {historyCount} chronological reading(s) ({latestReadingKey || 'READING#none'}) • <code>PROFILE</code>{' '}
+                  holds {savedAppliancesCount} saved appliance(s).
+                </p>
+              </div>
+
+              {/* Strands + Bedrock */}
+              <div className="rounded-2xl bg-[#f8faf8] border border-slate-200/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 font-bold text-slate-900">
+                  <Sparkles className="h-4 w-4 text-green-700" />
+                  <span>Strands Agents SDK + Amazon Bedrock</span>
+                </div>
+                <p className="text-slate-600">
+                  Agent mode:{' '}
+                  <code className="font-mono text-[11px] bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                    {detective?.mode || 'ready'}
+                  </code>
+                  {detective?.model_id && (
+                    <span className="ml-1.5 font-mono text-[11px] text-slate-700">({detective.model_id})</span>
+                  )}
+                </p>
+                {detective?.tools_used && detective.tools_used.length > 0 ? (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {detective.tools_used.map((toolName) => (
+                      <span
+                        key={toolName}
+                        className="font-mono text-[10px] px-2 py-0.5 rounded bg-green-50 border border-green-200 text-green-800"
+                      >
+                        {toolName}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    Runs verified tariff/appliance tools; uses <code>BedrockModel</code> when deployed with Bedrock access.
+                  </p>
+                )}
+              </div>
+
+              {/* EventBridge + SNS */}
+              <div className="rounded-2xl bg-[#f8faf8] border border-slate-200/80 p-3.5 space-y-1.5">
+                <div className="flex items-center gap-2 font-bold text-slate-900">
+                  <Bell className="h-4 w-4 text-green-700" />
+                  <span>EventBridge Watchdog + Amazon SNS</span>
+                </div>
+                <p className="text-slate-600">
+                  {alertSentMsg ? (
+                    <span className="text-green-800 font-medium">{alertSentMsg}</span>
+                  ) : (
+                    'No manual alert triggered in this session yet.'
+                  )}
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  <code>DailyColdWaveWatchdog</code> (<code>rate(1 day)</code>) deduplicates slab-cliff alerts in{' '}
+                  <code>ALERT#&lt;fingerprint&gt;</code>.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Developer / Admin Diagnostics ONLY */}
