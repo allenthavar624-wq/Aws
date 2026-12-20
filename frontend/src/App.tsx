@@ -407,41 +407,72 @@ export default function App() {
     }
   }
 
+  const loadBootData = async (): Promise<AuthConfigResponse | null> => {
+    try {
+      const [hRes, aRes, tRes, sRes, cRes] = await Promise.all([
+        fetch(`${API_BASE}/api/health`),
+        fetch(`${API_BASE}/api/auth/config`),
+        fetch(`${API_BASE}/api/tariffs`),
+        fetch(`${API_BASE}/api/sample-bills`),
+        fetch(`${API_BASE}/api/appliances/catalog`),
+      ])
+      if (hRes.ok) {
+        const h = await hRes.json()
+        setAwsMode(h.aws_mode)
+      }
+      let resolvedAuth: AuthConfigResponse | null = null
+      if (aRes.ok) {
+        resolvedAuth = (await aRes.json()) as AuthConfigResponse
+        setAuthConfig(resolvedAuth)
+      }
+      if (tRes.ok) {
+        const t = await tRes.json()
+        setTariffs(t.tariffs || [])
+      }
+      if (sRes.ok) {
+        const s = await sRes.json()
+        setSamples(s.samples || [])
+      }
+      if (cRes.ok) {
+        const c = await cRes.json()
+        setApplianceCatalog(c.catalog || [])
+      }
+      if (resolvedAuth) {
+        setErrorMsg(null)
+        setAuthError((prev) =>
+          prev && prev.includes('checking server authentication settings') ? null : prev
+        )
+      }
+      return resolvedAuth
+    } catch {
+      return null
+    }
+  }
+
   useEffect(() => {
-    const boot = async () => {
-      try {
-        const [hRes, aRes, tRes, sRes, cRes] = await Promise.all([
-          fetch(`${API_BASE}/api/health`),
-          fetch(`${API_BASE}/api/auth/config`),
-          fetch(`${API_BASE}/api/tariffs`),
-          fetch(`${API_BASE}/api/sample-bills`),
-          fetch(`${API_BASE}/api/appliances/catalog`),
-        ])
-        if (hRes.ok) {
-          const h = await hRes.json()
-          setAwsMode(h.aws_mode)
-        }
-        if (aRes.ok) {
-          const a = (await aRes.json()) as AuthConfigResponse
-          setAuthConfig(a)
-        }
-        if (tRes.ok) {
-          const t = await tRes.json()
-          setTariffs(t.tariffs || [])
-        }
-        if (sRes.ok) {
-          const s = await sRes.json()
-          setSamples(s.samples || [])
-        }
-        if (cRes.ok) {
-          const c = await cRes.json()
-          setApplianceCatalog(c.catalog || [])
-        }
-      } catch {
+    let cancelled = false
+    let timerId: number | undefined
+    let attempts = 0
+
+    const initWithRetry = async () => {
+      const cfg = await loadBootData()
+      if (cancelled || cfg) return
+      attempts += 1
+      if (attempts < 15) {
+        timerId = window.setTimeout(() => {
+          void initWithRetry()
+        }, 1500)
+      } else {
         setErrorMsg('Cannot reach the BijliGuard server right now. Please make sure the backend is running.')
       }
     }
-    void boot()
+    void initWithRetry()
+
+    return () => {
+      cancelled = true
+      if (timerId !== undefined) window.clearTimeout(timerId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -984,20 +1015,23 @@ export default function App() {
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!authConfig) {
-      setAuthError('Still checking server authentication settings. Please wait a moment.')
-      return
-    }
     setAuthLoading(true)
     setAuthError(null)
     setAuthNotice(null)
     try {
+      const activeCfg = authConfig ?? (await loadBootData())
+      if (!activeCfg) {
+        setAuthError(
+          'Cannot reach the BijliGuard backend server (port 8000). Please make sure both backend and frontend are running and try again.'
+        )
+        return
+      }
       if (authTab === 'login') {
-        const nextSession = await loginWithConfig(API_BASE, authConfig, authEmail, authPassword)
+        const nextSession = await loginWithConfig(API_BASE, activeCfg, authEmail, authPassword)
         setAuthPassword('')
         setSession(nextSession)
       } else if (authTab === 'register') {
-        const regRes = await registerWithConfig(API_BASE, authConfig, authEmail, authPassword, authUsername)
+        const regRes = await registerWithConfig(API_BASE, activeCfg, authEmail, authPassword, authUsername)
         if (regRes.needsConfirmation) {
           setAuthTab('confirm')
           setAuthNotice(regRes.message || 'Check your email for the verification code.')
@@ -1006,8 +1040,8 @@ export default function App() {
           setSession(regRes.session)
         }
       } else {
-        await confirmCognitoRegistration(authConfig, authEmail, confirmCode)
-        const nextSession = await loginWithConfig(API_BASE, authConfig, authEmail, authPassword)
+        await confirmCognitoRegistration(activeCfg, authEmail, confirmCode)
+        const nextSession = await loginWithConfig(API_BASE, activeCfg, authEmail, authPassword)
         setAuthPassword('')
         setConfirmCode('')
         setSession(nextSession)
